@@ -447,6 +447,27 @@ def _so_laboratorio(texto_atual, textos_anteriores, limite):
     )
 
 
+_ORDINAIS = {"primeiro": 1, "primeira": 1, "segundo": 2, "segunda": 2, "terceiro": 3, "terceira": 3,
+             "quarto": 4, "quarta": 4, "quinto": 5, "quinta": 5}
+
+
+def _escolha_numerica(texto):
+    """Se a mensagem e SO a escolha de uma opcao ('2', 'o 2', 'pode ser o 2', 'a segunda'),
+    devolve o numero; senao None."""
+    t = _sem_acento(texto or "").strip().lower()
+    t = re.sub(r"[.!?,;:]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"\b(por favor|pf|pfv|obrigad[oa]|ok|entao|ai|ta|ta bom)\b", " ", t)
+    t = re.sub(r"\b(pode ser|quero|vou querer|vou levar|me ve|manda|seria|fica com|vai ser|prefiro|escolho)\b", " ", t)
+    t = re.sub(r"\b(o|a|os|as|de|da|do|opcao|numero|n|item|numero)\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if re.fullmatch(r"\d{1,2}", t):
+        return int(t)
+    if t in _ORDINAIS:
+        return _ORDINAIS[t]
+    return None
+
+
 def contexto_catalogo(texto_atual, textos_anteriores=None):
     """Devolve um bloco de texto com produtos reais em estoque, ou ''."""
     if not SUPABASE_URL or not SUPABASE_ANON_KEY:
@@ -459,7 +480,24 @@ def contexto_catalogo(texto_atual, textos_anteriores=None):
                 "\n\nCATALOGO REAL DA FARMACIA (consultado agora no estoque; use ISTO para esta mensagem "
                 "do cliente, tem prioridade sobre a tabela fixa de precos):\n" + so_lab + "\n" + REGRAS
             )
-        segmentos = _segmentos(texto_atual)
+        texto_catalogo = texto_atual
+        aviso_escolha = ""
+        escolha = _escolha_numerica(texto_atual)
+        if escolha and textos_anteriores:
+            # cliente respondeu so com um numero: refaz a busca do ultimo pedido de produto
+            for t in reversed(textos_anteriores[-4:]):
+                if not _escolha_numerica(t) and _segmentos(t):
+                    texto_catalogo = t
+                    aviso_escolha = (
+                        f"ATENCAO: o cliente respondeu APENAS com o numero {escolha}. Olhe a SUA ULTIMA MENSAGEM: "
+                        f"se ela era uma lista numerada de opcoes, o cliente ESCOLHEU a opcao {escolha} dessa lista "
+                        f"(use exatamente o item e o preco dessa opcao, conferindo no catalogo abaixo); se ela perguntava "
+                        f"a quantidade, entao {escolha} e a quantidade. NUNCA diga que o produto nao esta na tabela de "
+                        f"precos nem que houve confusao: o catalogo abaixo e a fonte oficial.\n"
+                    )
+                    print(f"[CATALOGO] mensagem so de escolha ({escolha}): reusando busca anterior")
+                    break
+        segmentos = _segmentos(texto_catalogo)
         if not segmentos:
             return ""
         # mensagem so com dose (ex.: "40mg", "o de 10mg"): junta com o remedio da mensagem anterior.
@@ -478,7 +516,7 @@ def contexto_catalogo(texto_atual, textos_anteriores=None):
             if extra:
                 segmentos = [extra + atual]
         # palavras de FINALIDADE citadas pelo cliente ("adesivo PARA espinha", "pomada PRA assadura")
-        sem = _sem_acento(texto_atual)
+        sem = _sem_acento(texto_catalogo)
         finalidades = set()
         for m in re.finditer(r"\b(?:para|pra|contra)\s+(?:a |o |as |os |uma |um )?([a-z]{4,})", sem):
             finalidades.update(_tokens(m.group(1)))
@@ -546,7 +584,7 @@ def contexto_catalogo(texto_atual, textos_anteriores=None):
         return (
             "\n\nCATALOGO REAL DA FARMACIA (consultado agora no estoque; use ISTO para esta mensagem "
             "do cliente, tem prioridade sobre a tabela fixa de precos):\n"
-            + "\n".join(partes) + "\n" + REGRAS
+            + aviso_escolha + "\n".join(partes) + "\n" + REGRAS
         )
     except (CatalogoIndisponivel, requests.exceptions.RequestException) as e:
         print("[CATALOGO] BANCO INDISPONIVEL:", e)
