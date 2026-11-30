@@ -6,6 +6,7 @@ import json
 import base64
 import random
 import threading
+import unicodedata
 import time
 from datetime import datetime, timedelta
 import pytz
@@ -494,11 +495,15 @@ def limpar_numero(valor):
 
 encerrado = {}
 
-PALAVRAS_DESPEDIDA = [
-    "obrigad", "valeu", "vlw", "tchau", "ate mais", "ate logo", "de nada",
-    "por nada", "certeza", "beleza", "blz", "flw", "otimo", "otima",
+# Despedida/reconhecimento: compara por PALAVRA INTEIRA (ou prefixo, nos casos
+# marcados), nunca por pedaco de palavra. Antes "tem cetoprofeno" era ignorada
+# porque "cetoprofeno" contem "top".
+PALAVRAS_DESPEDIDA_PREFIXO = ["obrigad"]
+PALAVRAS_DESPEDIDA_EXATAS = {
+    "valeu", "vlw", "tchau", "certeza", "beleza", "blz", "flw", "otimo", "otima",
     "perfeito", "perfeita", "show", "top", "ok", "blza", "suave",
-]
+}
+FRASES_DESPEDIDA = ["ate mais", "ate logo", "de nada", "por nada"]
 
 
 def normalizar_texto(texto):
@@ -511,10 +516,19 @@ def e_mensagem_de_despedida(texto):
     norm = normalizar_texto(texto)
     if not norm or len(norm) > 25:
         return False
-    for p in PALAVRAS_DESPEDIDA:
-        if p in norm:
-            return True
-    return False
+    sem_acento = "".join(
+        c for c in unicodedata.normalize("NFD", norm) if unicodedata.category(c) != "Mn"
+    )
+    palavras = sem_acento.split()
+    # Pergunta de produto nunca e despedida ("tem algo top?", "tem ok?")
+    if "?" in texto or (palavras and palavras[0] in ("tem", "teria", "vcs", "voces")):
+        return False
+    if any(p.startswith(pref) for p in palavras for pref in PALAVRAS_DESPEDIDA_PREFIXO):
+        return True
+    if any(p in PALAVRAS_DESPEDIDA_EXATAS for p in palavras):
+        return True
+    junto = " " + " ".join(palavras) + " "
+    return any(f" {f} " in junto for f in FRASES_DESPEDIDA)
 
 
 PALAVRAS_DESCONTO = [
