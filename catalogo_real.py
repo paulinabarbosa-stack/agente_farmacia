@@ -320,8 +320,19 @@ def _equivalentes_da_marca(tk):
     return None
 
 
+def _preco_do_item(p):
+    try:
+        return float(p.get("preco_venda") or p.get("preco") or 0)
+    except Exception:
+        return 0.0
+
+
 def _linhas(achados, limite):
     linhas = []
+    # Ordena do MAIS BARATO para o mais caro (itens sem preco vao para o fim).
+    # Assim, quando o cliente pede pelo nome generico, as primeiras opcoes mostradas
+    # sao as mais em conta e nao as caixas grandes / marcas de referencia.
+    achados = sorted(achados, key=lambda p: (_preco_do_item(p) <= 0, _preco_do_item(p)))
     for p in achados[:limite]:
         # preco_venda = menor preco praticado (promocao/desconto); cai para o preco de lista
         preco = float(p.get("preco_venda") or p.get("preco") or 0)
@@ -371,6 +382,12 @@ REGRAS = (
     "(15) Se o cliente perguntou so por um LABORATORIO ou MARCA (ex.: 'do laboratorio X tem?') sem dizer qual "
     "remedio, e a lista mistura produtos diferentes, NAO despeje a lista: pergunte qual remedio ou principio "
     "ativo ele procura desse laboratorio. Se ele ja falou de um remedio antes na conversa, confira so esse. "
+    "(16) As linhas de cada item ja vem em ORDEM DE PRECO, da mais barata para a mais cara. Quando o cliente "
+    "pediu pelo nome do principio ativo (ex.: 'anlodipino 5mg'), sem citar marca, mostre PRIMEIRO as opcoes "
+    "mais em conta (ate 5, na ordem em que estao) e nao pule as baratas para mostrar as caras. Se houver itens "
+    "MUITO mais caros que os primeiros (ex.: caixa maior ou marca de referencia), nao os liste de cara: diga em "
+    "uma frase que ha outras marcas/apresentacoes mais caras e ofereca mostrar se o cliente quiser. Se o cliente "
+    "pediu uma marca ou apresentacao especifica, mostre exatamente essa. "
     "(8) NUNCA diga 'so um instante', 'ja volto', 'vou buscar o preco' ou 'vou verificar e retorno': voce "
     "nao consegue voltar depois. Responda tudo o que sabe AGORA, na mesma mensagem, e peca so o que "
     "realmente falta ao cliente."
