@@ -110,21 +110,48 @@ def sincronizar_produtos_uma_vez():
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         print("[SINC PRODUTOS] SUPABASE_URL/SERVICE_ROLE_KEY nao configurados")
         return
-    codigo = next((c for c in (139, 98, 97) if CHAVE_POR_CODIGO.get(c)), None)
-    if not codigo:
+    codigos = [c for c in (139, 98, 97) if CHAVE_POR_CODIGO.get(c)]
+    if not codigos:
         print("[SINC PRODUTOS] nenhuma chave HOS configurada")
         return
 
-    dados = _hos_request(codigo, "/produto/ativos?limit=30000&offset=0")
-    if isinstance(dados, dict):
-        for chave in ("itens", "items", "produtos", "data", "result"):
-            if isinstance(dados.get(chave), list):
-                dados = dados[chave]
-                break
-    if not isinstance(dados, list):
-        print("[SINC PRODUTOS] resposta inesperada da HOS:", str(dados)[:200])
-        return
-    print(f"[SINC PRODUTOS] {len(dados)} produtos ativos recebidos da HOS (codigo {codigo})")
+    # Cada loja (codigo) tem o seu catalogo no HOS. Le todas e junta por EAN,
+    # preferindo o item que veio com Descricao preenchida.
+    por_ean = {}
+    for codigo in codigos:
+        try:
+            dados = _hos_request(codigo, "/produto/ativos?limit=30000&offset=0")
+        except Exception as e:
+            print(f"[SINC PRODUTOS] erro lendo o codigo {codigo}:", e)
+            continue
+        if isinstance(dados, dict):
+            for chave in ("itens", "items", "produtos", "data", "result"):
+                if isinstance(dados.get(chave), list):
+                    dados = dados[chave]
+                    break
+        if not isinstance(dados, list):
+            print(f"[SINC PRODUTOS] resposta inesperada da HOS (codigo {codigo}):", str(dados)[:200])
+            continue
+        com_desc = sum(
+            1 for it in dados
+            if isinstance(it, dict) and _texto(_minusculas(it).get("descricao"))
+        )
+        print(f"[SINC PRODUTOS] {len(dados)} produtos ativos recebidos da HOS (codigo {codigo}), "
+              f"{com_desc} com Descricao preenchida")
+        for item in dados:
+            if not isinstance(item, dict):
+                continue
+            ean = _ean_do_item(_minusculas(item))
+            if not ean:
+                continue
+            atual = por_ean.get(ean)
+            if atual is None or (
+                not _texto(_minusculas(atual).get("descricao"))
+                and _texto(_minusculas(item).get("descricao"))
+            ):
+                por_ean[ean] = item
+    dados = list(por_ean.values())
+    print(f"[SINC PRODUTOS] {len(dados)} produtos unicos (por EAN) apos juntar os codigos {codigos}")
     if dados and isinstance(dados[0], dict):
         print("[SINC PRODUTOS] campos de um item:", sorted(dados[0].keys()))
 
