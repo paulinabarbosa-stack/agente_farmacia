@@ -43,7 +43,11 @@ def _sem_acento(texto):
 
 
 def _padrao(token):
-    # vogais viram '_' (coringa) para achar com ou sem acento no catalogo
+    # Palavras curtas (ate 5 letras) ficam exatas: "tira" virando "t_r_" achava PROCTER, NATURA...
+    # So a vogal inicial vira coringa (acento: "oleo" -> "_leo" acha "OLEO" e "OLEO").
+    if len(token) <= 5:
+        return ("_" + token[1:]) if token and token[0] in "aeiou" else token
+    # palavras longas: vogais viram '_' (coringa) para achar com ou sem acento no catalogo
     return "".join("_" if c in "aeiou" else c for c in token)
 
 
