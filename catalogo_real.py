@@ -25,7 +25,7 @@ PALAVRAS_IGNORADAS = {
     "poderia", "verificar", "verifica", "valor", "preco", "quanto", "custa", "fica",
     "sobre", "esse", "essa", "esse", "aqui", "ola", "oi", "bom", "boa", "dia", "tarde",
     "noite", "obrigado", "obrigada", "sim", "nao", "isso", "isto", "outro", "outra",
-    "mais", "menos", "estoque", "disponivel", "remedio", "medicamento", "comprar",
+    "voce", "vc", "senhora", "senhor", "mais", "menos", "estoque", "disponivel", "remedio", "medicamento", "comprar",
     "compra", "pedido", "pagamento", "pix", "cartao", "dinheiro", "entrega", "entregar",
     "retirar", "buscar", "endereco", "cpf", "nome", "cidade", "rua", "numero", "casa",
     "ficou", "total", "frete", "taxa", "caixa", "caixas", "cartela", "unidade",
@@ -98,7 +98,14 @@ SINONIMOS = {
 def _filtro_token(t):
     # procura no nome (que o HOS corta em 25 letras, ex.: "...40M") e tambem na
     # descricao completa guardada na sincronizacao (ex.: "...40MG C/30CPR REV")
-    var = SINONIMOS.get(t, [t])
+    var = list(SINONIMOS.get(t, [t]))
+    # "purant4" (junto) tambem acha "PURAN T4" (com espaco no cadastro)
+    if re.fullmatch(r"[a-z]{4,}\d{1,3}", t):
+        letras = re.match(r"[a-z]+", t).group(0)
+        numeros = t[len(letras):]
+        for corte in (1, 2, 3):
+            if len(letras) - corte >= 3:
+                var.append(f"{letras[:-corte]} {letras[-corte:]}{numeros}")
     partes = []
     for v in var:
         p = _padrao(v)
@@ -402,7 +409,7 @@ def _eh_laboratorio(token):
         r = requests.get(
             f"{SUPABASE_URL}/rest/v1/produtos",
             headers=_headers(),
-            params={"fabricante": f"ilike.*{_padrao(token)}*", "select": "id", "limit": 1},
+            params={"fabricante": f"ilike.*{token}*", "select": "id", "limit": 1},
             timeout=10,
         )
         return bool(r.ok and r.json())
@@ -434,6 +441,12 @@ def _so_laboratorio(texto_atual, textos_anteriores, limite):
         return None
     labs = [t for t in tk if _eh_laboratorio(t)]
     if len(labs) != len(tk):
+        return None
+    # se a palavra tambem e nome de produto (ex.: "puran"), nao e so laboratorio
+    try:
+        if any(_buscar_produtos([t]) for t in labs):
+            return None
+    except CatalogoIndisponivel:
         return None
     lab = labs[0]
     anterior = []
