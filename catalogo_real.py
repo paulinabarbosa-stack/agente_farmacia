@@ -196,6 +196,10 @@ def _procurar(tokens):
         for t in tokens:
             if re.fullmatch(r"\d+(mg|g|ml|mcg|ui)", t):
                 continue
+            # so palavras do dicionario (ex.: espinha/acne). Marca solta (ex.: "gtech") NAO pode
+            # puxar um produto de outra categoria (aparelho de pressao no lugar de tira de glicose).
+            if t not in SINONIMOS:
+                continue
             achados_t = _com_estoque(_buscar_produtos([t]))
             if achados_t and len(achados_t) <= 6:
                 if melhor is None or len(achados_t) < len(melhor[0]):
