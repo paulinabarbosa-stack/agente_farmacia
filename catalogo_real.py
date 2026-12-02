@@ -630,6 +630,16 @@ def contexto_catalogo(texto_atual, textos_anteriores=None):
                     + "\n".join(_linhas(achados, limite))
                 )
         print(f"[CATALOGO] segmentos={len(segmentos)} encontrados={sum(1 for r in resultados if r[0])}")
+        # aviso FIXO para tiras de glicemia: so servem no aparelho da mesma marca
+        sem_pedido = _sem_acento(texto_catalogo)
+        if re.search(r"glic|tira|fita", sem_pedido) and any("TIRA" in (p or "").upper() for p in partes):
+            partes.append(
+                "AVISO OBRIGATORIO (TIRAS DE GLICEMIA): tira de glicemia so funciona no aparelho (glicosimetro) "
+                "da MESMA marca. Na sua resposta, ANTES de listar as tiras, diga com clareza que as tiras abaixo "
+                "so servem em aparelho da marca delas (ex.: Accu-Chek) e NAO servem em aparelho de outra marca "
+                "(ex.: G-Tech, OneTouch). Depois pergunte qual aparelho o cliente tem. Nao pergunte 'qual voce "
+                "gostaria de levar' antes de saber o aparelho."
+            )
         return (
             "\n\nCATALOGO REAL DA FARMACIA (consultado agora no estoque; use ISTO para esta mensagem "
             "do cliente, tem prioridade sobre a tabela fixa de precos):\n"
