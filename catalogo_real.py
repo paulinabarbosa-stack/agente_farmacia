@@ -6,6 +6,7 @@ Se der qualquer erro, devolve "" e a Isabela segue como antes (tabela fixa).
 """
 import os
 import re
+import threading
 import unicodedata
 import requests
 
@@ -179,7 +180,86 @@ def _corrigir(tokens):
     return [ERROS_COMUNS.get(t, t) for t in tokens]
 
 
-def _procurar(tokens):
+_VOCAB = {"quando": 0.0, "palavras": []}
+_VOCAB_LOCK = threading.Lock()
+
+
+def _vocabulario():
+    """Palavras do catalogo (nome + descricao), sem acento e minusculas. Cache de 6 h."""
+    import time
+    agora = time.time()
+    if _VOCAB["palavras"] and agora - _VOCAB["quando"] < 21600:
+        return _VOCAB["palavras"]
+    with _VOCAB_LOCK:
+        if _VOCAB["palavras"] and time.time() - _VOCAB["quando"] < 21600:
+            return _VOCAB["palavras"]
+        palavras = set()
+        ini = 0
+        try:
+            while ini < 40000:
+                r = requests.get(
+                    f"{SUPABASE_URL}/rest/v1/produtos",
+                    headers={**_headers(), "Range": f"{ini}-{ini + 999}"},
+                    params={"select": "nome,descricao_completa", "order": "id"},
+                    timeout=20,
+                )
+                if not r.ok:
+                    print(f"[CATALOGO] vocabulario: {r.status_code} {r.text[:100]}")
+                    break
+                linhas = r.json()
+                for l in linhas:
+                    txt = _sem_acento(f"{l.get('nome') or ''} {l.get('descricao_completa') or ''}")
+                    for w in re.findall(r"[a-z]{5,}", txt):
+                        palavras.add(w)
+                if len(linhas) < 1000:
+                    break
+                ini += 1000
+        except Exception as e:
+            print("[CATALOGO] erro vocabulario:", e)
+        if palavras:
+            _VOCAB["palavras"] = sorted(palavras)
+            _VOCAB["quando"] = time.time()
+            print(f"[CATALOGO] vocabulario carregado: {len(palavras)} palavras")
+    return _VOCAB["palavras"]
+
+
+def _corrigir_digitacao(tokens):
+    """Corrige erro de digitacao pelo vocabulario do catalogo (ex.: rosuvastativa -> rosuvastatina).
+    So mexe em palavras de 6+ letras que nao existem no catalogo."""
+    import difflib
+    vocab = _vocabulario()
+    if not vocab:
+        return tokens
+    conjunto = set(vocab)
+    saida = []
+    for t in tokens:
+        if len(t) < 6 or not t.isalpha() or t in conjunto:
+            saida.append(t)
+            continue
+        candidatas = [w for w in vocab if abs(len(w) - len(t)) <= 2 and w[0] == t[0]]
+        p = difflib.get_close_matches(t, candidatas, n=1, cutoff=0.85)
+        saida.append(p[0] if p else t)
+    return saida
+
+
+try:  # aquece o vocabulario em segundo plano para a 1a consulta nao esperar
+    if SUPABASE_URL and SUPABASE_ANON_KEY:
+        threading.Thread(target=_vocabulario, daemon=True).start()
+except Exception:
+    pass
+
+
+def _procurar(tokens, _corrigido=False):
+    achados, usados, soltou = _procurar_base(tokens)
+    if not achados and not _corrigido:
+        corrigidos = _corrigir_digitacao(_corrigir(tokens)[:4])
+        if corrigidos != _corrigir(tokens)[:4]:
+            print(f"[CATALOGO] digitacao corrigida: {tokens} -> {corrigidos}")
+            return _procurar(corrigidos, _corrigido=True)
+    return achados, usados, soltou
+
+
+def _procurar_base(tokens):
     """Procura produtos COM estoque. Devolve (achados, palavras_usadas, soltou_do_fim).
     Tenta com todas as palavras; se nao achar, solta as do final (marca,
     tamanho, dosagem). Se nada, tenta sem a 1a palavra (palavra solta no
