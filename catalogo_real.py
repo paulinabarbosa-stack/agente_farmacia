@@ -367,7 +367,7 @@ REGRAS = (
     "(ex.: 10mg, 20mg, 40mg, 80mg), nao so as primeiras. "
     "(3) Se a dosagem ou o tipo muda o produto e o cliente nao disse, pergunte antes de fechar. "
     "(4) Nao diga a loja ao cliente a menos que ele pergunte. "
-    "(5) Medicamentos que exigem receita seguem a regra de receita do roteiro. "
+    "(5) Receita medica: mencione SOMENTE para antibioticos e controlados, conforme a regra de receita do roteiro; para os demais medicamentos NAO mencione receita. "
     "(6) Itens marcados como ENCONTRADO ou PARCIAL neste catalogo existem: NAO diga que nao temos e NAO use "
     "TRANSFERIR_ENCOMENDA para eles. "
     "(7) A tabela fixa de precos do roteiro tem valores ESTIMADOS e NAO vale mais para os produtos "
