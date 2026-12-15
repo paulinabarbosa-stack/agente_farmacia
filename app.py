@@ -2942,6 +2942,7 @@ def ask_openai(number, text):
             "de tabela). Use EXATAMENTE esse valor ao confirmar ou fechar esse pedido."
         )
 
+    bloco_catalogo = ""
     try:
         anteriores = [m["content"] for m in historico[number][:-1] if m.get("role") == "user"]
         bloco_catalogo = contexto_catalogo(text, anteriores)
@@ -2968,9 +2969,7 @@ def ask_openai(number, text):
             return "Desculpe, tive um problema interno. Pode repetir sua mensagem?"
 
         reply = resultado["choices"][0]["message"]["content"]
-        # marca interna do catalogo: nunca pode aparecer para o cliente
-        import re as _re_marca
-        reply = _re_marca.sub(r"\s*\[\s*EXIGE\s+RECEITA\s*\]", "", reply, flags=_re_marca.IGNORECASE)
+        reply = ajustar_aviso_receita(reply, bloco_catalogo)
         historico[number].append({"role": "assistant", "content": reply})
         return reply
 
@@ -2984,6 +2983,32 @@ def ask_openai(number, text):
     except Exception as e:
         print("ERRO inesperado OpenAI:", str(e))
         return "Ocorreu um erro inesperado. Por favor, tente novamente."
+
+
+def ajustar_aviso_receita(reply, bloco_catalogo):
+    """Remove a marca interna [EXIGE RECEITA] e, se a resposta citar um produto marcado
+    e a IA nao avisou da receita, acrescenta o aviso fixo (decidido pelo dado, nao pela IA)."""
+    import re as _r
+    import unicodedata as _u
+
+    def _norm(t):
+        t = _u.normalize("NFD", t or "")
+        t = "".join(c for c in t if _u.category(c) != "Mn")
+        return _r.sub(r"[^a-z0-9]", "", t.lower())
+
+    marcados = []
+    for linha in (bloco_catalogo or "").splitlines():
+        if "[EXIGE RECEITA]" in linha and linha.strip().startswith("- "):
+            nome = linha.strip()[2:].split(" | R$")[0]
+            chave = _norm(nome)[:16]
+            if chave:
+                marcados.append(chave)
+    reply = _r.sub(r"\s*\[\s*EXIGE\s+RECEITA\s*\]", "", reply, flags=_r.IGNORECASE)
+    reply = _r.sub(r"[ \t]*\|[ \t]*(?=\n|$)", "", reply)
+    rn = _norm(reply)
+    if marcados and any(c in rn for c in marcados) and "receita" not in rn:
+        reply = reply.rstrip() + "\n\nAtencao: para os itens que exigem receita, e necessario apresentar a receita medica valida na entrega ou retirada."
+    return reply
 
 
 def oferecer_produto_proativamente(number):
