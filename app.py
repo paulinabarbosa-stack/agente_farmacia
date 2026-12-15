@@ -2968,6 +2968,9 @@ def ask_openai(number, text):
             return "Desculpe, tive um problema interno. Pode repetir sua mensagem?"
 
         reply = resultado["choices"][0]["message"]["content"]
+        # marca interna do catalogo: nunca pode aparecer para o cliente
+        import re as _re_marca
+        reply = _re_marca.sub(r"\s*\[\s*EXIGE\s+RECEITA\s*\]", "", reply, flags=_re_marca.IGNORECASE)
         historico[number].append({"role": "assistant", "content": reply})
         return reply
 
