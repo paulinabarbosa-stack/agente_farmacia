@@ -125,12 +125,19 @@ def _buscar_produtos(tokens):
     if not usados:
         return []
     filtros = ",".join(_filtro_token(t) for t in usados)
+    url = f"{SUPABASE_URL}/rest/v1/produtos"
+    base = {"and": f"({filtros})", "order": "nome", "limit": 120}
+    # ctrl = flag "Controlado" que o HOS informa no cadastro (guardado em hos_raw)
     r = requests.get(
-        f"{SUPABASE_URL}/rest/v1/produtos",
-        headers=_headers(),
-        params={"and": f"({filtros})", "select": "id,nome,preco,preco_venda,descricao_completa", "order": "nome", "limit": 120},
-        timeout=15,
+        url, headers=_headers(), timeout=15,
+        params={**base, "select": "id,nome,preco,preco_venda,descricao_completa,ctrl:hos_raw->>Controlado"},
     )
+    if not r.ok:
+        # se o campo extra falhar, busca sem ele (a busca nunca pode parar)
+        r = requests.get(
+            url, headers=_headers(), timeout=15,
+            params={**base, "select": "id,nome,preco,preco_venda,descricao_completa"},
+        )
     if not r.ok:
         print(f"[CATALOGO] erro produtos: {r.status_code} {r.text[:150]}")
         raise CatalogoIndisponivel(f"produtos {r.status_code}")
@@ -422,6 +429,23 @@ def _preco_do_item(p):
         return 0.0
 
 
+_ANTIBIOTICOS = (
+    "amoxicilina", "azitromicina", "cefalexina", "cefadroxila", "cefuroxima", "ceftriaxona",
+    "ciprofloxacino", "levofloxacino", "norfloxacino", "claritromicina", "eritromicina",
+    "sulfametoxazol", "metronidazol", "clindamicina", "doxiciclina", "tetraciclina",
+    "penicilina", "ampicilina", "benzilpenicilina", "nitrofurantoina", "gentamicina",
+    "cefaclor", "amoxil", "zitromax", "keflex", "bactrim", "flagyl",
+)
+
+
+def _exige_receita(p):
+    """True so quando o dado diz: flag Controlado do HOS ou antibiotico da lista."""
+    if str(p.get("ctrl") or "").strip().lower() == "true":
+        return True
+    txt = _sem_acento(f"{p.get('nome') or ''} {p.get('descricao_completa') or ''}")
+    return any(a in txt for a in _ANTIBIOTICOS)
+
+
 def _linhas(achados, limite):
     linhas = []
     # Ordena do MAIS BARATO para o mais caro (itens sem preco vao para o fim).
@@ -432,7 +456,8 @@ def _linhas(achados, limite):
         # preco_venda = menor preco praticado (promocao/desconto); cai para o preco de lista
         preco = float(p.get("preco_venda") or p.get("preco") or 0)
         nome_exibido = _nome_para_exibir(p)
-        linhas.append(f"  - {nome_exibido} | R$ {preco:.2f} | lojas: {', '.join(p['lojas'])}")
+        marca_rx = " | [EXIGE RECEITA]" if _exige_receita(p) else ""
+        linhas.append(f"  - {nome_exibido} | R$ {preco:.2f} | lojas: {', '.join(p['lojas'])}{marca_rx}")
     if len(achados) > limite:
         linhas.append(f"  (+ {len(achados) - limite} outros itens parecidos nao listados)")
     return linhas
@@ -447,7 +472,10 @@ REGRAS = (
     "(ex.: 10mg, 20mg, 40mg, 80mg), nao so as primeiras. "
     "(3) Se a dosagem ou o tipo muda o produto e o cliente nao disse, pergunte antes de fechar. "
     "(4) Nao diga a loja ao cliente a menos que ele pergunte. "
-    "(5) Receita medica: mencione SOMENTE para antibioticos e controlados, conforme a regra de receita do roteiro; para os demais medicamentos NAO mencione receita. "
+    "(5) Receita medica: mencione receita SOMENTE se a linha do produto que o cliente escolheu tiver a marca [EXIGE RECEITA]; "
+    "nesse caso avise que e necessario apresentar receita medica valida. Se a linha NAO tiver essa marca, NAO mencione receita, "
+    "NAO diga que e controlado e NAO tente adivinhar (antigripais, analgesicos, vitaminas etc. nunca sao controlados). "
+    "A marca [EXIGE RECEITA] e interna: nao escreva esse texto ao cliente. "
     "(6) Itens marcados como ENCONTRADO ou PARCIAL neste catalogo existem: NAO diga que nao temos e NAO use "
     "TRANSFERIR_ENCOMENDA para eles. "
     "(7) A tabela fixa de precos do roteiro tem valores ESTIMADOS e NAO vale mais para os produtos "
