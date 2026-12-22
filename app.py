@@ -18,6 +18,21 @@ from catalogo_real import _nome_para_exibir as catalogo_nome_exibicao, _sem_acen
 
 app = Flask(__name__)
 
+
+def _registrar_ip_de_saida():
+    """Escreve no log o IP publico que este servidor usa para sair para a internet
+    (e o que o HOS enxerga). So informativo."""
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip", "https://checkip.amazonaws.com"):
+        try:
+            ip = requests.get(url, timeout=10).text.strip()
+            print(f"[IP SAIDA] {ip} (consultado em {url})", flush=True)
+            return
+        except Exception as e:
+            print(f"[IP SAIDA] falha em {url}: {e}", flush=True)
+
+
+threading.Thread(target=_registrar_ip_de_saida, daemon=True).start()
+
 KEY = os.environ.get("OPENAI_API_KEY")
 BASE = os.environ.get("UAZAPI_URL")
 TOKEN = os.environ.get("UAZAPI_TOKEN")
