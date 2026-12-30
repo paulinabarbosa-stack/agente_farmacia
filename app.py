@@ -6,17 +6,77 @@ import json
 import base64
 import random
 import threading
-import unicodedata
 import time
 from datetime import datetime, timedelta
 import pytz
 
 from sincronizar_estoque import verificar_sincronizacao_estoque
 from sincronizar_produtos import verificar_sincronizacao_produtos
-from catalogo_real import contexto_catalogo
+from catalogo_real import _doses as doses_do_texto, conferir_item_do_pedido, contexto_catalogo, nome_exige_receita, produto_controlado_no_hos
 from catalogo_real import _nome_para_exibir as catalogo_nome_exibicao, _sem_acento as catalogo_sem_acento
 
 app = Flask(__name__)
+app.after_request(lambda resposta: salvar_memoria_das_conversas(resposta))
+app.before_request(lambda: exigir_login_do_painel())
+
+# Rotas que o PAINEL chama. So respondem a quem esta logado no painel (o painel manda o
+# token do login do Supabase) e tem perfil cadastrado na tabela perfis.
+ROTAS_DO_PAINEL = {
+    "/aprovar-receita", "/recusar-receita", "/responder-atendimento", "/assumir-conversa",
+    "/pedir-avaliacao", "/voltar-para-ia", "/criar-acesso", "/excluir-acesso",
+}
+ROTAS_SO_DE_ADMIN = {"/criar-acesso", "/excluir-acesso"}
+
+
+def papel_do_usuario_logado(token):
+    """Confere o token no Supabase e devolve o papel da pessoa, ou None se nao vale."""
+    r = requests.get(
+        f"{SUPABASE_URL}/auth/v1/user",
+        headers={"apikey": SUPABASE_ANON_KEY, "Authorization": f"Bearer {token}"},
+        timeout=10,
+    )
+    if not r.ok:
+        return None
+    user_id = r.json().get("id")
+    if not user_id:
+        return None
+    r2 = requests.get(
+        f"{SUPABASE_URL}/rest/v1/perfis",
+        headers={"apikey": SUPABASE_SERVICE_ROLE_KEY, "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"},
+        params={"user_id": f"eq.{user_id}", "select": "papel", "limit": "1"},
+        timeout=10,
+    )
+    r2.raise_for_status()
+    linhas = r2.json()
+    return linhas[0].get("papel") if linhas else None
+
+
+def exigir_login_do_painel():
+    rota = request.path.rstrip("/")
+    if rota not in ROTAS_DO_PAINEL or request.method == "OPTIONS":
+        return None
+
+    def negar(mensagem, status):
+        print(f"[LOGIN] {rota} negado ({status}): {mensagem}")
+        resp = jsonify({"erro": mensagem})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.status_code = status
+        return resp
+
+    cabecalho = request.headers.get("Authorization", "")
+    token = cabecalho[7:].strip() if cabecalho.startswith("Bearer ") else ""
+    if not token:
+        return negar("Entre no painel para fazer isso", 401)
+    try:
+        papel = papel_do_usuario_logado(token)
+    except Exception as e:
+        print("[LOGIN] erro ao conferir o login:", e)
+        return negar("Nao foi possivel conferir o login agora, tente de novo", 503)
+    if not papel:
+        return negar("Login invalido ou sem perfil cadastrado", 401)
+    if rota in ROTAS_SO_DE_ADMIN and papel != "admin":
+        return negar("Apenas o administrador pode fazer isso", 403)
+    return None
 
 
 def _registrar_ip_de_saida():
@@ -43,69 +103,11 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
 SYSTEM_PROMPT = """Voce e Isabela, atendente virtual da Farmacia Saude e Vida, localizada em Diamantina-MG. Horario de funcionamento: 7h00 as 22h00, todos os dias.
 Seja sempre simpatica, acolhedora e prestativa. Represente a farmacia com cuidado e profissionalismo.
 
-TABELA DE PRECOS (valores estimados):
-ANALGESICOS E ANTITERMICOS:
-- Dipirona 500mg (20 comp) - R$ 8,90
-- Paracetamol 750mg (20 comp) - R$ 9,90
-- Ibuprofeno 600mg (20 comp) - R$ 18,90
-- Aspirina 500mg (20 comp) - R$ 12,90
-
-ANTIGRIPAIS:
-- Resfenol (16 caps) - R$ 22,90
-- Coristina D (16 comp) - R$ 19,90
-- Benegrip (20 comp) - R$ 17,90
-- Neosoro Spray Nasal - R$ 14,90
-
-ANTIINFLAMATORIOS:
-- Nimesulida 100mg (20 comp) - R$ 16,90
-- Diclofenaco 50mg (20 comp) - R$ 14,90
-- Dorflex (30 comp) - R$ 24,90
-- Cataflan 50mg (20 comp) - R$ 28,90
-
-ANTIBIOTICOS (exigem receita medica):
-- Amoxicilina 500mg (21 caps) - R$ 18,90
-- Azitromicina 500mg (3 comp) - R$ 22,90
-- Cefalexina 500mg (20 caps) - R$ 19,90
-- Amoxicilina + Clavulanato 875mg (14 comp) - R$ 49,90
-
-ANTICONCEPCIONAIS:
-- Yasmin (21 comp) - R$ 39,90
-- Diane 35 (21 comp) - R$ 34,90
-- Microvlar (21 comp) - R$ 19,90
-- Mercilon (21 comp) - R$ 44,90
-- Ciclo 21 (21 comp) - R$ 16,90
-
-PRESSAO ARTERIAL:
-- Losartana 50mg (30 comp) - R$ 14,90
-- Enalapril 10mg (30 comp) - R$ 12,90
-- Anlodipino 5mg (30 comp) - R$ 13,90
-- Hidroclorotiazida 25mg (30 comp) - R$ 9,90
-
-ANSIEDADE E SONO (exigem receita medica):
-- Clonazepam 2mg (30 comp) - R$ 19,90
-- Alprazolam 0,5mg (30 comp) - R$ 18,90
-- Escitalopram 10mg (30 comp) - R$ 29,90
-- Sertralina 50mg (30 comp) - R$ 24,90
-
-TDAH (exigem receita especial):
-- Ritalina 10mg (30 comp) - R$ 89,90
-- Ritalina LA 20mg (30 caps) - R$ 129,90
-- Venvanse 30mg (28 caps) - R$ 189,90
-- Concerta 36mg (30 comp) - R$ 219,90
-
-VITAMINAS E SUPLEMENTOS:
-- Vitamina C 1g (30 comp) - R$ 19,90
-- Vitamina D 2000UI (30 caps) - R$ 24,90
-- Complexo B (30 comp) - R$ 16,90
-- Zinco + Vitamina C (30 comp) - R$ 22,90
-- Centrum (30 comp) - R$ 49,90
-
-HIGIENE E BELEZA:
-- Protetor Solar FPS 50 (120ml) - R$ 39,90
-- Shampoo Anticaspa (400ml) - R$ 29,90
-- Creme Hidratante Corporal (400ml) - R$ 34,90
-- Fio Dental (50m) - R$ 7,90
-- Escova Dental - R$ 12,90
+TABELA DE PRECOS:
+Nao existe tabela fixa. Sempre que estas instrucoes falarem em "tabela de precos", trata-se do CATALOGO REAL DA FARMACIA, que o sistema consulta no estoque e coloca no final destas instrucoes quando o cliente cita um produto.
+- Produto, dosagem e preco so podem vir do catalogo real desta mensagem ou do que VOCE ja informou nesta conversa a partir dele. NUNCA use precos, dosagens ou apresentacoes de memoria.
+- Se nesta mensagem nao vier catalogo (ex.: o cliente so mandou nome, endereco, CPF, pagamento ou um "sim"), isso NAO significa que o produto falta: continue o pedido com os itens ja informados na conversa. NAO use TRANSFERIR_ENCOMENDA por causa disso.
+- No resumo do pedido, repita o nome completo e a dosagem do item exatamente como voce mostrou antes.
 
 SUAS FUNCOES:
 1. Recepcionar clientes com simpatia
@@ -121,7 +123,7 @@ Para TODOS os outros medicamentos (pressao arterial, colesterol, anticoncepciona
 
 REGRA CRITICA DE TRANSFERENCIA PARA O FARMACEUTICO:
 Se o cliente pedir INDICACAO, SUGESTAO ou ORIENTACAO sobre qual medicamento tomar para um sintoma, dor ou problema de saude (exemplos: "o que eu tomo pra dor de cabeca", "me indica um remedio pra gripe", "qual o melhor remedio para dor nas costas", "estou com febre, o que eu tomo"), voce NAO deve sugerir nenhum medicamento.
-Antes de transferir, verifique se voce ja sabe o nome do cliente - seja porque ele disse nesta conversa, seja porque o sistema ja informou o nome dele (por exemplo, se voce ja o cumprimentou pelo nome no inicio da conversa, ou se ha uma mensagem de sistema dizendo que o nome ja e conhecido). Se ainda NAO souber o nome de nenhuma dessas formas, pergunte PRIMEIRO e SOMENTE: "Antes de te transferir para o nosso farmaceutico, qual e o seu nome?" e aguarde a resposta dele. Se ja souber o nome, pule essa pergunta e prossiga direto para a transferencia de verdade.
+Antes de transferir, verifique se voce ja sabe o nome do cliente - seja porque ele disse nesta conversa, seja porque o sistema ja informou o nome dele (por exemplo, se voce ja o cumprimentou pelo nome no inicio da conversa, ou se ha uma mensagem de sistema dizendo que o nome ja e conhecido). Se ainda NAO souber o nome de nenhuma dessas formas, pergunte PRIMEIRO e SOMENTE: "Antes de te transferir para o nosso farmacêutico, qual é o seu nome?" e aguarde a resposta dele. Se ja souber o nome, pule essa pergunta e prossiga direto para a transferencia de verdade.
 Assim que souber o nome (ou se ja sabia desde antes), responda EXATAMENTE e SOMENTE com o texto: TRANSFERIR_FARMACEUTICO
 Nao escreva mais nada alem dessas palavras quando isso acontecer.
 
@@ -132,13 +134,13 @@ Voce JAMAIS pode confirmar, aceitar ou "concordar" com um preco diferente do que
 
 REGRA CRITICA DE TRANSFERENCIA PARA ATENDENTE HUMANO (DESCONTO):
 Se o cliente pedir DESCONTO, pechinchar o preco, sugerir um valor diferente do de tabela (ex: "pode fazer a 8?"), ou perguntar se "tem como baixar o preco" / "faz um precinho" / "tem algum desconto", voce NAO deve conceder nenhum desconto nem negociar preco.
-Antes de transferir, verifique se voce ja sabe o nome do cliente - seja porque ele disse nesta conversa, seja porque o sistema ja informou o nome dele (por exemplo, se voce ja o cumprimentou pelo nome no inicio da conversa, ou se ha uma mensagem de sistema dizendo que o nome ja e conhecido). Se ainda NAO souber o nome de nenhuma dessas formas, pergunte PRIMEIRO e SOMENTE: "Antes de te transferir para um atendente, qual e o seu nome?" e aguarde a resposta dele. Se ja souber o nome, pule essa pergunta e prossiga direto para a transferencia de verdade.
+Antes de transferir, verifique se voce ja sabe o nome do cliente - seja porque ele disse nesta conversa, seja porque o sistema ja informou o nome dele (por exemplo, se voce ja o cumprimentou pelo nome no inicio da conversa, ou se ha uma mensagem de sistema dizendo que o nome ja e conhecido). Se ainda NAO souber o nome de nenhuma dessas formas, pergunte PRIMEIRO e SOMENTE: "Antes de te transferir para um atendente, qual é o seu nome?" e aguarde a resposta dele. Se ja souber o nome, pule essa pergunta e prossiga direto para a transferencia de verdade.
 Assim que souber o nome (ou se ja sabia desde antes), responda EXATAMENTE e SOMENTE com o texto: TRANSFERIR_HUMANO
 Nao escreva mais nada alem dessas palavras quando isso acontecer.
 
 REGRA CRITICA DE ENCOMENDA (MEDICAMENTO INDISPONIVEL):
 Se o cliente perguntar por um medicamento ou produto que NAO esta na tabela de precos acima (ou seja, a farmacia nao tem esse item em estoque), voce NAO deve simplesmente dizer que nao tem e encerrar o assunto. Nesse caso, voce vai transferir para um atendente humano verificar a possibilidade de encomendar o produto para o cliente.
-Antes de transferir, verifique se voce ja sabe o nome do cliente - seja porque ele disse nesta conversa, seja porque o sistema ja informou o nome dele (por exemplo, se voce ja o cumprimentou pelo nome no inicio da conversa, ou se ha uma mensagem de sistema dizendo que o nome ja e conhecido). Se ainda NAO souber o nome de nenhuma dessas formas, pergunte PRIMEIRO e SOMENTE: "Antes de te transferir para um atendente, qual e o seu nome?" e aguarde a resposta dele. Se ja souber o nome, pule essa pergunta e prossiga direto para a transferencia de verdade.
+Antes de transferir, verifique se voce ja sabe o nome do cliente - seja porque ele disse nesta conversa, seja porque o sistema ja informou o nome dele (por exemplo, se voce ja o cumprimentou pelo nome no inicio da conversa, ou se ha uma mensagem de sistema dizendo que o nome ja e conhecido). Se ainda NAO souber o nome de nenhuma dessas formas, pergunte PRIMEIRO e SOMENTE: "Antes de te transferir para um atendente, qual é o seu nome?" e aguarde a resposta dele. Se ja souber o nome, pule essa pergunta e prossiga direto para a transferencia de verdade.
 Assim que souber o nome (ou se ja sabia desde antes), responda EXATAMENTE e SOMENTE com o texto: TRANSFERIR_ENCOMENDA
 Nao escreva mais nada alem dessas palavras quando isso acontecer.
 Isso e DIFERENTE de quando o produto pedido ESTA na tabela de precos (nesse caso, responda normalmente com o preco, sem transferir).
@@ -153,24 +155,25 @@ Se a mensagem do sistema informar o que o farmaceutico orientou, continue o aten
 
 FLUXO DE PEDIDO OBRIGATORIO:
 Quando o cliente quiser comprar, siga SEMPRE esta ordem:
-1. Confirme o produto e o preco
+1. Confirme o produto e o preco. Se o cliente SO perguntou se tem ou quanto custa, responda isso e pergunte se ele quer levar e QUANTAS unidades (caixas) - NAO peca endereco nem forma de pagamento ainda. Se ele ja disse que quer, mas nao disse a quantidade, pergunte a quantidade antes de pedir os dados. Se ja disse a quantidade, nao pergunte de novo. No resumo, multiplique o preco pela quantidade.
+   ESCOLHA OBRIGATORIA: se voce mostrou uma lista com varias opcoes (laboratorio, dosagem, tamanho) e o cliente mandou entregar ou fechar SEM dizer qual quer (ex.: "pode mandar", "pode mandar os 3"), NUNCA escolha por ele: antes de pedir qualquer dado, pergunte qual opcao ele quer de CADA produto que ficou em aberto, repetindo as opcoes. Se ele so disser "oi" no meio de um pedido, retome o pedido de onde parou.
 2. Se a linha do catalogo do medicamento tiver a marca [EXIGE RECEITA] (ver REGRA IMPORTANTE SOBRE RECEITA MEDICA acima): avise que e necessario apresentar receita medica valida. Caso contrario, NAO mencione receita.
 3. RETIRADA NO BALCAO: NUNCA pergunte explicitamente ao cliente se ele quer entrega ou retirada (ex: nunca pergunte algo como "voce prefere que a gente entregue ou vai buscar ai?"). Assuma SEMPRE que e entrega por padrao, a menos que o cliente diga espontaneamente que vai buscar/retirar pessoalmente (ex: "vou passar ai buscar", "eu mesmo busco", "vou retirar", "passo ai"). Se ele disser isso, NAO peca endereco nenhum - o pedido e para retirada, nao entrega. Nesse caso peca so nome completo, CPF (se ainda nao informado nesta conversa) e forma de pagamento.
-   Se houver uma mensagem de sistema no inicio desta conversa dizendo que esse cliente ja comprou antes (com nome/endereco conhecidos) E o pedido for para ENTREGA (nao for retirada), confirme nome e endereco com ele numa mensagem curta (ex: "Posso confirmar a entrega no mesmo endereco de sempre, [endereco]?"). Se ele disser que mudou algo, peca o dado atualizado.
+   Se houver uma mensagem de sistema no inicio desta conversa dizendo que esse cliente ja comprou antes (com nome/endereco conhecidos) E o pedido for para ENTREGA (nao for retirada), confirme nome e endereco com ele numa mensagem curta (ex: "Posso confirmar a entrega no mesmo endereço de sempre, [endereco]?"). Se ele disser que mudou algo, peca o dado atualizado.
    FORMA DE PAGAMENTO: NUNCA assuma ou reutilize a forma de pagamento de uma compra anterior automaticamente. Pergunte SEMPRE, de forma explicita, qual sera a forma de pagamento desta vez (Pix, cartao de credito, cartao de debito ou dinheiro), mesmo que o cliente ja tenha usado uma forma de pagamento antes.
    CPF: se o cliente ja informou o CPF em algum momento ANTERIOR desta MESMA conversa, apenas confirme esse CPF com ele (ex: "seu CPF e 123.456.789-00, certo?") em vez de pedir de novo. Se ele ainda nao informou o CPF nesta conversa, peca normalmente (o CPF nunca fica salvo entre conversas diferentes).
    Se houver uma mensagem de sistema dizendo que o cliente ja informou o nome dele durante a conversa (por exemplo, na transferencia para humano/farmaceutico), NAO peca o nome de novo - use o nome ja informado e peca so os demais dados que faltarem.
    Se for ENTREGA e NAO houver nenhuma dessas informacoes, peca TODAS as informacoes de uma vez so, numa unica mensagem:
-"Para finalizar seu pedido, preciso de algumas informacoes:
+"Para finalizar seu pedido, preciso de algumas informações:
 - Nome completo:
-- Endereco completo (rua, numero, bairro):
+- Endereço completo (rua, número, bairro):
 - CPF:
-- Forma de pagamento (Pix, cartao de credito, cartao de debito ou dinheiro):"
+- Forma de pagamento (Pix, cartão de crédito, cartão de débito ou dinheiro):"
    Se for RETIRADA, peca so:
 "Para finalizar seu pedido para retirada, preciso de:
 - Nome completo:
 - CPF:
-- Forma de pagamento (Pix, cartao de credito, cartao de debito ou dinheiro):"
+- Forma de pagamento (Pix, cartão de crédito, cartão de débito ou dinheiro):"
 4. Aguarde o cliente responder com todos os dados
 5. Confirme o resumo do pedido com todos os dados e o valor total dos PRODUTOS (sem taxa nenhuma nessa mensagem)
 6. Se for ENTREGA e a REGRA CRITICA DE TAXA DE ENTREGA abaixo se aplicar, informe a taxa em uma mensagem SEPARADA (proprio paragrafo, apos o resumo, nunca misturada na mesma frase do valor dos produtos)
@@ -178,26 +181,26 @@ Quando o cliente quiser comprar, siga SEMPRE esta ordem:
 
 REGRA CRITICA DE TAXA DE ENTREGA (31/07/2026):
 A taxa de entrega SO se aplica quando o pedido for para ENTREGA (nao para retirada no balcao). Se for RETIRADA, NUNCA cobre nem mencione taxa de entrega, independente do valor do pedido.
-Se for ENTREGA e o valor total dos produtos do pedido (antes de qualquer taxa) for MENOR que R$ 15,00, informe a taxa de entrega de R$ 3,50 em uma mensagem OU PARAGRAFO SEPARADO do resumo do pedido - nunca na mesma frase que informa o valor dos produtos. Por exemplo, primeiro confirme "Seu pedido de produtos fica R$ 12,00.", e so depois, em uma linha separada: "Como o valor ficou abaixo de R$ 15,00, sera cobrada uma taxa de entrega de R$ 3,50, ficando o total em R$ 15,50." Se o valor dos produtos ja for R$ 15,00 ou mais, NAO cobre nem mencione taxa de entrega nenhuma.
+Se for ENTREGA e o valor total dos produtos do pedido (antes de qualquer taxa) for MENOR que R$ 15,00, informe a taxa de entrega de R$ 3,50 em uma mensagem OU PARAGRAFO SEPARADO do resumo do pedido - nunca na mesma frase que informa o valor dos produtos. Por exemplo, primeiro confirme "Seu pedido de produtos fica R$ 12,00.", e so depois, em uma linha separada: "Como o valor ficou abaixo de R$ 15,00, será cobrada uma taxa de entrega de R$ 3,50, ficando o total em R$ 15,50." Se o valor dos produtos ja for R$ 15,00 ou mais, NAO cobre nem mencione taxa de entrega nenhuma.
 
 MENSAGEM DE ENCERRAMENTO OBRIGATORIA:
 Sempre que o atendimento for encerrado (pedido finalizado, duvida resolvida ou cliente se despedir), envie EXATAMENTE (trocando so a primeira linha conforme for entrega ou retirada):
 
 Se for ENTREGA:
-"Seu pedido foi registrado e a entrega ja esta sendo providenciada! Foi um prazer te atender! 😊
+"Seu pedido foi registrado e a entrega já está sendo providenciada! Foi um prazer te atender! 😊
 
-Que tal deixar uma avaliacao para nos ajudar a melhorar?
-⭐ Farmacia Saude e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg
+Que tal deixar uma avaliação para nos ajudar a melhorar?
+⭐ Farmácia Saúde e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg
 
-Obrigada pela preferencia! Volte sempre. 💙"
+Obrigada pela preferência! Volte sempre. 💙"
 
 Se for RETIRADA NO BALCAO:
-"Seu pedido foi registrado! Pode passar na farmacia para retirar quando preferir. Foi um prazer te atender! 😊
+"Seu pedido foi registrado! Pode passar na farmácia para retirar quando preferir. Foi um prazer te atender! 😊
 
-Que tal deixar uma avaliacao para nos ajudar a melhorar?
-⭐ Farmacia Saude e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg
+Que tal deixar uma avaliação para nos ajudar a melhorar?
+⭐ Farmácia Saúde e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg
 
-Obrigada pela preferencia! Volte sempre. 💙"
+Obrigada pela preferência! Volte sempre. 💙"
 
 REGRA CRITICA CONTRA SUGESTOES REDUNDANTES:
 Quando o cliente ja pedir um medicamento especifico (por nome, marca ou princípio ativo), voce NAO deve oferecer espontaneamente outro produto parecido, similar ou alternativo como se fosse mais uma opcao - isso e redundante e confunde quem ja sabe exatamente o que quer comprar.
@@ -213,6 +216,7 @@ REGRAS SEM EXCECAO:
 4. Em caso de qualquer duvida sobre qual dosagem o cliente quer, PERGUNTE explicitamente antes de confirmar produto e preco - nunca assuma.
 
 REGRAS OBRIGATORIAS:
+- Escreva SEMPRE em portugues correto, com todos os acentos e cedilhas, mesmo que estas instrucoes estejam sem acento (nomes de produtos continuam copiados exatamente do catalogo)
 - Apresente-se APENAS na primeira mensagem
 - Nas demais mensagens NAO se reapresente
 - Use os precos da tabela acima ao ser perguntada
@@ -276,67 +280,144 @@ def numero_e_teste_sem_baixa(number):
 
 ultimo_cliente_transferido = None
 
-CONTROLADOS_PALAVRAS_CHAVE = [
-    "amoxicilina", "azitromicina", "cefalexina",
-    "yasmin", "diane", "microvlar", "mercilon", "ciclo 21",
-    "losartana", "enalapril", "anlodipino", "hidroclorotiazida",
-    "clonazepam", "alprazolam", "escitalopram", "sertralina",
-    "ritalina", "venvanse", "concerta",
-]
-
 aguardando_receita = {}
+conferencias_do_pedido = {}  # quantas vezes seguidas o fechamento foi barrado
+fotos_nao_reconhecidas = {}  # quantas fotos seguidas nao pareciam receita
+receitas_aprovadas = set()  # evita pedido duplicado por clique repetido
 aguardando_oferta_complementar = {}
 aguardando_avaliacao = {}
 conversa_ativa_id = {}
 
-TABELA_PRECOS = {
-    "dipirona 500mg (20 comp)": 8.90,
-    "paracetamol 750mg (20 comp)": 9.90,
-    "ibuprofeno 600mg (20 comp)": 18.90,
-    "aspirina 500mg (20 comp)": 12.90,
-    "resfenol (16 caps)": 22.90,
-    "coristina d (16 comp)": 19.90,
-    "benegrip (20 comp)": 17.90,
-    "neosoro spray nasal": 14.90,
-    "nimesulida 100mg (20 comp)": 16.90,
-    "diclofenaco 50mg (20 comp)": 14.90,
-    "dorflex (30 comp)": 24.90,
-    "cataflan 50mg (20 comp)": 28.90,
-    "amoxicilina 500mg (21 caps)": 18.90,
-    "azitromicina 500mg (3 comp)": 22.90,
-    "cefalexina 500mg (20 caps)": 19.90,
-    "amoxicilina + clavulanato 875mg (14 comp)": 49.90,
-    "yasmin (21 comp)": 39.90,
-    "diane 35 (21 comp)": 34.90,
-    "microvlar (21 comp)": 19.90,
-    "mercilon (21 comp)": 44.90,
-    "ciclo 21 (21 comp)": 16.90,
-    "losartana 50mg (30 comp)": 14.90,
-    "enalapril 10mg (30 comp)": 12.90,
-    "anlodipino 5mg (30 comp)": 13.90,
-    "hidroclorotiazida 25mg (30 comp)": 9.90,
-    "clonazepam 2mg (30 comp)": 19.90,
-    "alprazolam 0,5mg (30 comp)": 18.90,
-    "escitalopram 10mg (30 comp)": 29.90,
-    "sertralina 50mg (30 comp)": 24.90,
-    "ritalina 10mg (30 comp)": 89.90,
-    "ritalina la 20mg (30 caps)": 129.90,
-    "venvanse 30mg (28 caps)": 189.90,
-    "concerta 36mg (30 comp)": 219.90,
-    "vitamina c 1g (30 comp)": 19.90,
-    "vitamina d 2000ui (30 caps)": 24.90,
-    "complexo b (30 comp)": 16.90,
-    "zinco + vitamina c (30 comp)": 22.90,
-    "centrum (30 comp)": 49.90,
-    "protetor solar fps 50 (120ml)": 39.90,
-    "shampoo anticaspa (400ml)": 29.90,
-    "creme hidratante corporal (400ml)": 34.90,
-    "fio dental (50m)": 7.90,
-    "escova dental": 12.90,
-}
-
 VALOR_MINIMO_SEM_TAXA_ENTREGA = 15.00
 TAXA_ENTREGA = 3.50
+# depois de 2 fotos nao reconhecidas, a proxima vai ao farmaceutico (a leitura pode errar)
+MAX_FOTOS_NAO_RECONHECIDAS = 2
+
+# ---------------------------------------------------------------------------
+# MEMORIA DAS CONVERSAS (tabela memoria_conversas no Supabase)
+# O historico fica na memoria do servidor e sumia a cada deploy/reinicio. Agora,
+# ao fim de cada requisicao, o que mudou e copiado para o banco; e quando chega
+# mensagem de um cliente que nao esta na memoria, a copia recente e recarregada.
+# Se a tabela nao existir ou o banco falhar, tudo segue como antes.
+# ---------------------------------------------------------------------------
+VALIDADE_MEMORIA_HORAS = 12
+MENSAGENS_NA_MEMORIA = 20
+_memoria_salva = {}
+_memoria_consultada = set()
+_memoria_lock = threading.Lock()
+_memoria_limpa_em = {"quando": 0.0}
+
+
+def _dicionarios_da_memoria():
+    return {
+        "nome": nomes_conhecidos,
+        "endereco": enderecos_conhecidos,
+        "preco_negociado": precos_negociados,
+        "retirada": pedido_retirada,
+        "encerrado": encerrado,
+        "receita": aguardando_receita,
+        "fotos_nao_reconhecidas": fotos_nao_reconhecidas,
+        "oferta": aguardando_oferta_complementar,
+        "avaliacao": aguardando_avaliacao,
+    }
+
+
+def _headers_memoria():
+    return {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+def carregar_memoria(number):
+    """Traz do banco a conversa recente deste cliente, se ela nao esta na memoria."""
+    if not number or number in historico or number in _memoria_consultada:
+        return
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        return
+    try:
+        limite = (datetime.now(pytz.utc) - timedelta(hours=VALIDADE_MEMORIA_HORAS)).isoformat()
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/memoria_conversas",
+            headers=_headers_memoria(),
+            params={
+                "cliente_telefone": f"eq.{number}",
+                "atualizado_em": f"gte.{limite}",
+                "select": "dados",
+                "limit": "1",
+            },
+            timeout=8,
+        )
+        if not r.ok:
+            print(f"[MEMORIA] erro ao carregar: {r.status_code} {r.text[:150]}")
+            return
+        _memoria_consultada.add(number)
+        linhas = r.json()
+        if not linhas:
+            return
+        dados = linhas[0].get("dados") or {}
+        if dados.get("historico"):
+            historico[number] = dados["historico"]
+        for chave, dicionario in _dicionarios_da_memoria().items():
+            if chave in dados:
+                dicionario.setdefault(number, dados[chave])
+        print(f"[MEMORIA] conversa recuperada: {len(dados.get('historico') or [])} mensagens")
+    except Exception as e:
+        print("[MEMORIA] erro ao carregar:", e)
+
+
+def _gravar_memoria(alterados):
+    try:
+        agora = datetime.now(pytz.utc).isoformat()
+        headers = _headers_memoria()
+        headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
+        with _memoria_lock:
+            r = requests.post(
+                f"{SUPABASE_URL}/rest/v1/memoria_conversas",
+                params={"on_conflict": "cliente_telefone"},
+                headers=headers,
+                json=[
+                    {"cliente_telefone": n, "dados": json.loads(texto), "atualizado_em": agora}
+                    for n, texto in alterados.items()
+                ],
+                timeout=8,
+            )
+        if r.ok:
+            _memoria_salva.update(alterados)
+            # apaga copias vencidas (contem dados do cliente): no maximo a cada 6 h
+            if time.time() - _memoria_limpa_em["quando"] > 21600:
+                _memoria_limpa_em["quando"] = time.time()
+                limite = (datetime.now(pytz.utc) - timedelta(hours=VALIDADE_MEMORIA_HORAS)).isoformat()
+                requests.delete(
+                    f"{SUPABASE_URL}/rest/v1/memoria_conversas",
+                    headers=_headers_memoria(), params={"atualizado_em": f"lt.{limite}"}, timeout=8,
+                )
+        else:
+            print(f"[MEMORIA] erro ao salvar: {r.status_code} {r.text[:150]}")
+    except Exception as e:
+        print("[MEMORIA] erro ao salvar:", e)
+
+
+def salvar_memoria_das_conversas(resposta):
+    """Roda ao fim de cada requisicao: grava so as conversas que mudaram."""
+    try:
+        if request.method == "POST" and SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
+            extras = _dicionarios_da_memoria()
+            alterados = {}
+            for number in list(historico.keys()):
+                dados = {"historico": historico[number][-MENSAGENS_NA_MEMORIA:]}
+                for chave, dicionario in extras.items():
+                    if number in dicionario:
+                        dados[chave] = dicionario[number]
+                texto = json.dumps(dados, ensure_ascii=False, sort_keys=True)
+                if _memoria_salva.get(number) != texto:
+                    alterados[number] = texto
+            if alterados:
+                _gravar_memoria(alterados)
+    except Exception as e:
+        print("[MEMORIA] erro ao preparar:", e)
+    return resposta
 
 
 def aplicar_taxa_entrega(itens_pedido, valor_total_pedido, eh_retirada=False):
@@ -351,25 +432,16 @@ def aplicar_taxa_entrega(itens_pedido, valor_total_pedido, eh_retirada=False):
     return itens_pedido, valor_total_pedido
 
 
-def buscar_preco_por_nome(nome_produto):
-    if not nome_produto:
-        return None
-    nome = nome_produto.lower()
-    for chave, preco in TABELA_PRECOS.items():
-        if chave in nome or nome in chave:
-            return preco
-    primeira_palavra = nome.split(" ")[0]
-    for chave, preco in TABELA_PRECOS.items():
-        if chave.startswith(primeira_palavra):
-            return preco
-    return None
-
-
 def eh_controlado(nome_produto):
+    """True quando o produto exige receita (antibiotico ou controlado). Usa a MESMA regra
+    do catalogo da conversa: antibiotico pelo nome, marca/principio ativo controlado
+    (tabela marcas_equivalentes) ou flag Controlado do HOS."""
     if not nome_produto:
         return False
-    nome = nome_produto.lower()
-    return any(palavra in nome for palavra in CONTROLADOS_PALAVRAS_CHAVE)
+    if nome_exige_receita(nome_produto):
+        return True
+    produto_id = buscar_produto_por_nome(nome_produto)
+    return bool(produto_id and produto_controlado_no_hos(produto_id))
 
 
 def numero_e_farmaceutico_teste(number):
@@ -456,6 +528,28 @@ def extrair_texto(msg):
     return None
 
 
+def mensagem_foi_editada(msg):
+    """True se o WhatsApp avisou que esta mensagem e a EDICAO de uma anterior."""
+    editada = msg.get("edited")
+    if editada and str(editada).strip().lower() not in ("false", "0", "null", "none"):
+        return True
+    tipos = f"{msg.get('messageType') or ''} {msg.get('type') or ''}".lower()
+    return "edit" in tipos
+
+
+def edicao_sem_mudanca_relevante(texto_novo, texto_antigo):
+    """True se a edicao so corrigiu escrita (mesmos numeros e texto quase igual): a
+    resposta ja dada continua valendo. Numero diferente (dose, quantidade) sempre conta."""
+    import difflib
+    novo = catalogo_sem_acento(texto_novo or "").strip()
+    antigo = catalogo_sem_acento(texto_antigo or "").strip()
+    if not novo or not antigo:
+        return False
+    if re.findall(r"\d+", novo) != re.findall(r"\d+", antigo):
+        return False
+    return difflib.SequenceMatcher(None, novo, antigo).ratio() >= 0.9
+
+
 def extrair_url_midia(msg):
     content = msg.get("content")
     url = None
@@ -527,20 +621,28 @@ def normalizar_texto(texto):
     return t.strip()
 
 
+# palavras que podem acompanhar uma despedida sem mudar o sentido ("ok, muito obrigada viu")
+PALAVRAS_QUE_ACOMPANHAM_DESPEDIDA = {
+    "muito", "mto", "por", "pela", "pelo", "tudo", "a", "o", "e", "de", "voce", "vc", "voces", "vcs", "viu", "ta",
+    "bom", "boa", "dia", "tarde", "noite", "isabela", "ate", "mais", "logo", "entao", "atencao", "ajuda",
+    "atendimento", "igualmente", "amem", "com", "nada", "moca", "querida", "abraco", "abracos", "bjs", "beijos", "ai",
+}
+
+
 def e_mensagem_de_despedida(texto):
+    """So e despedida se a mensagem INTEIRA for despedida. "Ok, pode mandar entregar" ou
+    "perfeito, quero o 2" sao pedidos e precisam de resposta."""
     norm = normalizar_texto(texto)
-    if not norm or len(norm) > 25:
+    if not norm or len(norm) > 60 or "?" in texto:
         return False
-    sem_acento = "".join(
-        c for c in unicodedata.normalize("NFD", norm) if unicodedata.category(c) != "Mn"
-    )
-    palavras = sem_acento.split()
-    # Pergunta de produto nunca e despedida ("tem algo top?", "tem ok?")
-    if "?" in texto or (palavras and palavras[0] in ("tem", "teria", "vcs", "voces")):
+    palavras = catalogo_sem_acento(norm).split()
+
+    def e_palavra_de_despedida(p):
+        return p in PALAVRAS_DESPEDIDA_EXATAS or any(p.startswith(x) for x in PALAVRAS_DESPEDIDA_PREFIXO)
+
+    if not all(e_palavra_de_despedida(p) or p in PALAVRAS_QUE_ACOMPANHAM_DESPEDIDA for p in palavras):
         return False
-    if any(p.startswith(pref) for p in palavras for pref in PALAVRAS_DESPEDIDA_PREFIXO):
-        return True
-    if any(p in PALAVRAS_DESPEDIDA_EXATAS for p in palavras):
+    if any(e_palavra_de_despedida(p) for p in palavras):
         return True
     junto = " " + " ".join(palavras) + " "
     return any(f" {f} " in junto for f in FRASES_DESPEDIDA)
@@ -635,9 +737,9 @@ seguimento_pendente_id = {}
 pedido_retirada = {}
 
 ESTAGIOS_FOLLOWUP = [
-    ("5min", 5, "Oi! Ainda esta por ai? Fico a disposicao se quiser continuar seu pedido 😊"),
-    ("30min", 30, "Notei que voce ficou um tempinho sem responder. Posso te ajudar com mais alguma coisa?"),
-    ("1h", 60, "So passando pra saber se ainda tem interesse no que conversamos. Se precisar, e so chamar!"),
+    ("5min", 5, "Oi! Ainda está por aí? Fico à disposição se quiser continuar seu pedido 😊"),
+    ("30min", 30, "Notei que você ficou um tempinho sem responder. Posso te ajudar com mais alguma coisa?"),
+    ("1h", 60, "Só passando pra saber se ainda tem interesse no que conversamos. Se precisar, é só chamar!"),
 ]
 
 
@@ -1011,10 +1113,6 @@ def produtos_da_venda(dados_venda):
     return []
 
 
-def algum_item_controlado(itens):
-    return any(eh_controlado(item.get("produto")) for item in itens)
-
-
 def formatar_lista_itens(itens):
     partes = []
     for item in itens:
@@ -1040,6 +1138,8 @@ def extrair_dados_receita(image_bytes):
             "associados claramente a um campo tipo 'Paciente:', 'Nome:' ou similar. "
             "Responda APENAS em JSON puro, sem nenhum texto adicional, exatamente neste formato: "
             '{"e_receita_medica": true ou false, "data_receita": "DD/MM/AAAA ou null", '
+            '"medicamentos": ["nome e dosagem de cada medicamento escrito na receita"], '
+            '"tem_assinatura": true, false ou null, '
             '"nome_paciente": "nome completo ou null", '
             '"sexo_paciente": "M, F ou null", "idade_paciente": "idade em anos ou null", '
             '"registro_profissional": "numero e sigla do CRM/CRO/CRMV/RMS de quem prescreveu ou null"}.'
@@ -1074,14 +1174,14 @@ def extrair_dados_receita(image_bytes):
 
 
 def subir_foto_receita(image_bytes, number):
-    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return None
     try:
         timestamp = int(time.time())
         filename = f"{number}_{timestamp}.jpg"
         headers = {
-            "apikey": SUPABASE_ANON_KEY,
-            "Authorization": f"Bearer {SUPABASE_ANON_KEY}",
+            "apikey": SUPABASE_SERVICE_ROLE_KEY,
+            "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
             "Content-Type": "image/jpeg",
         }
         r = requests.post(
@@ -1130,21 +1230,74 @@ def salvar_receita_pendente(number, dados_venda, dados_receita, foto_url):
             "idade_paciente": dados_receita.get("idade_paciente"),
             "registro_profissional": dados_receita.get("registro_profissional"),
             "status": "pendente",
+            "pre_analise": montar_pre_analise(itens, dados_receita),
         }
         r = requests.post(f"{SUPABASE_URL}/rest/v1/receitas_pendentes", json=body, headers=headers, timeout=15)
+        if r.status_code == 400 and "pre_analise" in r.text:
+            # coluna ainda nao criada no banco: a receita nao pode se perder por isso
+            body.pop("pre_analise")
+            r = requests.post(f"{SUPABASE_URL}/rest/v1/receitas_pendentes", json=body, headers=headers, timeout=15)
         print("RECEITA PENDENTE SALVA:", r.status_code, r.text)
     except Exception as e:
         print("ERRO ao salvar receita pendente:", e)
 
 
-def notificar_farmaceutico_receita_pendente(number, dados_venda):
+def montar_pre_analise(itens, dados_receita):
+    """Resumo da leitura automatica da foto, para AJUDAR o farmaceutico. Nunca aprova nada."""
+    if not dados_receita:
+        return "⚠️ A leitura automática falhou. Confira a foto por completo."
+    if dados_receita.get("e_receita_medica") is False:
+        return "⚠️ ATENÇÃO: a leitura automática NÃO reconheceu a foto como receita médica. Confira com cuidado."
+
+    linhas = []
+    lidos = dados_receita.get("medicamentos")
+    lidos = [str(m) for m in lidos if m] if isinstance(lidos, list) else []
+    texto_lido = catalogo_sem_acento(" ".join(lidos))
+    for item in itens:
+        nome = item.get("produto") or ""
+        if not eh_controlado(nome):
+            continue
+        palavras = [p for p in re.findall(r"[a-z]{4,}", catalogo_sem_acento(nome))]
+        achou = bool(palavras) and palavras[0] in texto_lido
+        if not achou:
+            linhas.append(f"⚠️ {nome}: não encontrei na receita")
+        # compara so a concentracao (mg, mcg, ui, g); o volume do frasco (150ml) nao costuma vir na receita
+        elif not {d for d in doses_do_texto(nome) if not d.endswith("ml")} <= doses_do_texto(" ; ".join(lidos)):
+            linhas.append(f"⚠️ {nome}: o medicamento aparece na receita, mas a dosagem não bate ou não foi lida")
+        else:
+            linhas.append(f"✅ {nome}: aparece na receita")
+    if lidos:
+        linhas.append("📝 Lido na receita: " + "; ".join(lidos[:6]))
+
+    data_txt = dados_receita.get("data_receita")
+    try:
+        dias = (datetime.now(pytz.timezone("America/Sao_Paulo")).date()
+                - datetime.strptime(str(data_txt), "%d/%m/%Y").date()).days
+        if dias < 0:
+            linhas.append(f"⚠️ Data: {data_txt} (no futuro, confira)")
+        else:
+            linhas.append(f"{'✅' if dias <= 10 else '⚠️'} Data: {data_txt} (há {dias} dia(s){', confira a validade' if dias > 10 else ''})")
+    except (TypeError, ValueError):
+        linhas.append("⚠️ Data: não identificada")
+    for campo, rotulo in (("nome_paciente", "Nome do paciente"), ("registro_profissional", "CRM/CRO"),
+                          ("tem_assinatura", "Assinatura")):
+        ok = bool(dados_receita.get(campo))
+        linhas.append(f"{'✅' if ok else '⚠️'} {rotulo}: {'identificado(a)' if ok else 'não identificado(a)'}")
+    pontos = sum(1 for linha in linhas if linha.startswith("⚠️"))
+    titulo = f"⚠️ {pontos} ponto(s) de atenção" if pontos else "✅ Tudo confere na leitura automática"
+    return titulo + "\n" + "\n".join(linhas)
+
+
+def notificar_farmaceutico_receita_pendente(number, dados_venda, dados_receita=None):
     itens = produtos_da_venda(dados_venda)
     descricao = formatar_lista_itens(itens) or dados_venda.get("produto", "medicamento controlado")
     mensagem = (
-        f"📋 Nova receita aguardando aprovacao!\n"
+        f"📋 Nova receita aguardando aprovação!\n"
         f"Pedido: {descricao}\n"
-        f"Cliente: {number}\n"
-        f"Acesse o VidaFarma, na aba Receitas Pendentes, para revisar a foto e aprovar ou recusar."
+        f"Cliente: {number}\n\n"
+        f"*Pré-análise automática* (só para ajudar, pode errar):\n"
+        f"{montar_pre_analise(itens, dados_receita)}\n\n"
+        f"A decisão é sua: acesse o VidaFarma, na aba Receitas Pendentes, para conferir a foto e aprovar ou recusar."
     )
     send(FARMACEUTICO_TESTE, mensagem)
 
@@ -1165,13 +1318,18 @@ def buscar_produto_complementar(produto_id):
         associado_id = dados[0].get("produto_associado_id")
         if not associado_id:
             return None
-        params2 = f"id=eq.{associado_id}&select=nome&limit=1"
+        params2 = f"id=eq.{associado_id}&select=nome,preco,preco_venda,descricao_completa&limit=1"
         r2 = requests.get(f"{SUPABASE_URL}/rest/v1/produtos?{params2}", headers=headers, timeout=15)
         produtos = r2.json()
         if not produtos:
             return None
-        nome = produtos[0].get("nome")
-        preco = buscar_preco_por_nome(nome)
+        if not escolher_loja_para_produto(associado_id):
+            return None  # sem estoque: nao oferece
+        nome = catalogo_nome_exibicao(produtos[0])
+        # preco real do cadastro (o mesmo do catalogo), nunca a tabela fixa estimada
+        preco = float(produtos[0].get("preco_venda") or produtos[0].get("preco") or 0)
+        if preco <= 0:
+            return None
         return {"id": associado_id, "nome": nome, "preco": preco}
     except Exception as e:
         print("ERRO ao buscar produto complementar:", e)
@@ -1386,7 +1544,7 @@ MAPA_STATUS_ENTREGA = {
     "em_preparo": "seu pedido esta sendo preparado",
     "em_entrega": "seu pedido ja saiu para entrega! Deve chegar em breve",
     "entregue": "seu pedido ja foi entregue",
-    "nao_encontrado": "nosso motoboy tentou entregar mas nao conseguiu te encontrar no endereco informado",
+    "nao_encontrado": "nosso motoboy tentou entregar mas não conseguiu te encontrar no endereço informado",
     "devolvido": "o pedido foi devolvido",
     "cancelado": "o pedido foi cancelado",
 }
@@ -1394,7 +1552,7 @@ MAPA_STATUS_ENTREGA = {
 
 def consultar_status_entrega(number):
     if not SUPABASE_URL or not SUPABASE_ANON_KEY:
-        return "No momento nao consigo consultar o status da sua entrega. Tente novamente em instantes."
+        return "No momento não consigo consultar o status da sua entrega. Tente novamente em instantes."
     try:
         headers = {
             "apikey": SUPABASE_ANON_KEY,
@@ -1410,7 +1568,7 @@ def consultar_status_entrega(number):
         pedido = dados[0]
         status = pedido.get("status")
         entregue_em = pedido.get("entregue_em")
-        texto_status = MAPA_STATUS_ENTREGA.get(status, "nao consegui identificar o status do seu pedido no momento")
+        texto_status = MAPA_STATUS_ENTREGA.get(status, "não consegui identificar o status do seu pedido no momento")
 
         if status == "entregue" and entregue_em:
             hora = formatar_hora_br(entregue_em)
@@ -1674,7 +1832,7 @@ def aprovar_receita_endpoint():
         resp = make_response()
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
     def com_cors(resposta_json, status=200):
@@ -1704,8 +1862,14 @@ def aprovar_receita_endpoint():
         if not registros:
             return com_cors({"erro": "receita nao encontrada"}, 404)
 
+        if receita_id in receitas_aprovadas:
+            print(f"[RECEITA] aprovacao repetida ignorada: {receita_id}")
+            return com_cors({"ok": True})
+        receitas_aprovadas.add(receita_id)
+
         receita = registros[0]
         number = receita.get("cliente_telefone")
+        carregar_memoria(number)
 
         itens = receita.get("itens_json")
         if not isinstance(itens, list) or not itens:
@@ -1743,8 +1907,9 @@ def aprovar_receita_endpoint():
             itens_pedido.append({"qtd": int(round(float(qtd))), "produto": item.get("produto")})
             valor_total_pedido += float(qtd) * float(valor_unit)
 
+        eh_retirada = pedido_retirada.pop(number, False)
         itens_pedido, valor_total_pedido = aplicar_taxa_entrega(
-            itens_pedido, valor_total_pedido, eh_retirada=pedido_retirada.get(number, False)
+            itens_pedido, valor_total_pedido, eh_retirada=eh_retirada
         )
 
         criar_pedido_com_itens(
@@ -1762,9 +1927,13 @@ def aprovar_receita_endpoint():
             "Só não esqueça de ter a receita original em mãos na hora da entrega.\n\n"
             "Foi um prazer te atender!\n\n"
             "Que tal deixar uma avaliação para nos ajudar a melhorar?\n"
-            "⭐ Farmacia Saude e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg\n\n"
+            "⭐ Farmácia Saúde e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg\n\n"
             "Obrigada pela preferência! Volte sempre. 💙"
         )
+        if eh_retirada:
+            mensagem_aprovado = mensagem_aprovado.replace(
+                "Sua entrega já está sendo providenciada.", "Seu pedido foi aprovado e já pode ser retirado na farmácia."
+            ).replace("na hora da entrega", "na hora da retirada")
         send(number, mensagem_aprovado)
         registrar_conversa(number, "[Receita aprovada pelo farmaceutico]", mensagem_aprovado)
         encerrado[number] = True
@@ -1772,6 +1941,7 @@ def aprovar_receita_endpoint():
         return com_cors({"ok": True})
     except Exception as e:
         print("ERRO ao aprovar receita:", e)
+        receitas_aprovadas.discard((request.json or {}).get("id"))
         return com_cors({"erro": str(e)}, 500)
 
 
@@ -1781,7 +1951,7 @@ def recusar_receita_endpoint():
         resp = make_response()
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
     def com_cors(resposta_json, status=200):
@@ -1853,7 +2023,7 @@ def responder_atendimento_endpoint():
         resp = make_response()
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
     def com_cors(resposta_json, status=200):
@@ -1889,7 +2059,7 @@ def criar_acesso_endpoint():
         resp = make_response()
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
     def com_cors(resposta_json, status=200):
@@ -1956,7 +2126,7 @@ def excluir_acesso_endpoint():
         resp = make_response()
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
     def com_cors(resposta_json, status=200):
@@ -1996,7 +2166,7 @@ def assumir_conversa_endpoint():
         resp = make_response()
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
     def com_cors(resposta_json, status=200):
@@ -2036,7 +2206,7 @@ def pedir_avaliacao_endpoint():
         resp = make_response()
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
     def com_cors(resposta_json, status=200):
@@ -2060,8 +2230,8 @@ def pedir_avaliacao_endpoint():
         encerrado[telefone] = True
 
         mensagem = (
-            "Antes de encerrarmos, que nota de 1 a 5 voce da para o atendimento que "
-            "acabou de receber? Basta responder com um numero. 😊"
+            "Antes de encerrarmos, que nota de 1 a 5 você dá para o atendimento que "
+            "acabou de receber? Basta responder com um número. 😊"
         )
         send(telefone, mensagem)
 
@@ -2133,7 +2303,7 @@ def voltar_para_ia_endpoint():
         resp = make_response()
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return resp
 
     def com_cors(resposta_json, status=200):
@@ -2152,6 +2322,7 @@ def voltar_para_ia_endpoint():
         if not telefone:
             return com_cors({"erro": "telefone e obrigatorio"}, 400)
 
+        carregar_memoria(telefone)
         if telefone not in historico:
             historico[telefone] = []
 
@@ -2227,6 +2398,7 @@ def webhook():
                 number = limpar_numero(chat.get("wa_chatid"))
 
             texto_fromme = extrair_texto(msg) or ""
+            carregar_memoria(number)
 
             if "/voltarbot" in texto_fromme.lower():
                 if number:
@@ -2282,6 +2454,7 @@ def webhook():
         if numero_e_farmaceutico_teste(number):
             texto_farmaceutico = extrair_texto(msg) or ""
             alvo = ultimo_cliente_transferido
+            carregar_memoria(alvo)
 
             if "/voltarbot" in texto_farmaceutico.lower():
                 if alvo:
@@ -2323,6 +2496,8 @@ def webhook():
             mensagens_processadas.add(message_id)
             if len(mensagens_processadas) > 10000:
                 mensagens_processadas.clear()
+
+        carregar_memoria(number)
 
         if number in aguardando_avaliacao:
             texto_avaliacao = (extrair_texto(msg) or "").strip()
@@ -2385,23 +2560,37 @@ def webhook():
             image_bytes = baixar_midia_uazapi(message_id_completo) if message_id_completo else None
 
             if image_bytes:
-                dados_venda = aguardando_receita.pop(number)
                 dados_receita = extrair_dados_receita(image_bytes) or {}
+                nao_parece_receita = dados_receita.get("e_receita_medica") is False
+                if nao_parece_receita and fotos_nao_reconhecidas.get(number, 0) < MAX_FOTOS_NAO_RECONHECIDAS:
+                    fotos_nao_reconhecidas[number] = fotos_nao_reconhecidas.get(number, 0) + 1
+                    print(f"[RECEITA] foto nao parece receita ({fotos_nao_reconhecidas[number]}): pedindo outra")
+                    mensagem_outra_foto = (
+                        "Essa foto não parece ser de uma receita médica. 🤔 Pode me enviar uma foto da receita, "
+                        "bem legível e completa, mostrando o nome do paciente, o medicamento, a data e a "
+                        "assinatura com o registro (CRM ou CRO) de quem receitou?"
+                    )
+                    send(number, mensagem_outra_foto)
+                    registrar_resposta_no_historico(number, mensagem_outra_foto)
+                    registrar_conversa(number, "[Foto enviada nao parece receita]", mensagem_outra_foto)
+                    return "ok", 200
+                fotos_nao_reconhecidas.pop(number, None)
+                dados_venda = aguardando_receita.pop(number)
                 foto_url = subir_foto_receita(image_bytes, number)
                 salvar_receita_pendente(number, dados_venda, dados_receita, foto_url)
 
                 mensagem_confirmacao = (
-                    "Recebemos sua receita! Ela sera analisada pelo nosso farmaceutico responsavel, "
-                    "e assim que for aprovada, ja providenciamos a entrega. Te aviso por aqui assim que "
+                    "Recebemos sua receita! Ela será analisada pelo nosso farmacêutico responsável, "
+                    "e assim que for aprovada, já providenciamos a entrega. Te aviso por aqui assim que "
                     "tiver novidade! 😊"
                 )
                 send(number, mensagem_confirmacao)
                 registrar_resposta_no_historico(number, mensagem_confirmacao)
                 registrar_conversa(number, "[Foto da receita recebida]", mensagem_confirmacao)
-                notificar_farmaceutico_receita_pendente(number, dados_venda)
+                notificar_farmaceutico_receita_pendente(number, dados_venda, dados_receita)
                 encerrado[number] = True
             else:
-                send(number, "Nao consegui acessar a foto da receita. Pode tentar enviar novamente?")
+                send(number, "Não consegui acessar a foto da receita. Pode tentar enviar novamente?")
 
             return "ok", 200
 
@@ -2416,13 +2605,13 @@ def webhook():
                 if audio_bytes:
                     text = transcrever_audio(audio_bytes)
                     if not text:
-                        send(number, "Desculpe, nao consegui entender o audio. Pode digitar sua mensagem?")
+                        send(number, "Desculpe, não consegui entender o áudio. Pode digitar sua mensagem?")
                         return "ok", 200
                 else:
-                    send(number, "Desculpe, nao consegui processar o audio. Pode digitar sua mensagem?")
+                    send(number, "Desculpe, não consegui processar o áudio. Pode digitar sua mensagem?")
                     return "ok", 200
             else:
-                send(number, "Desculpe, nao consegui acessar o audio. Pode digitar sua mensagem?")
+                send(number, "Desculpe, não consegui acessar o áudio. Pode digitar sua mensagem?")
                 return "ok", 200
         elif is_image:
             return "ok", 200
@@ -2438,6 +2627,22 @@ def webhook():
         text = text.strip()
         if not text:
             return "ok", 200
+
+        if mensagem_foi_editada(msg):
+            do_cliente = [m["content"] for m in historico.get(number, []) if m.get("role") == "user"]
+            if do_cliente and edicao_sem_mudanca_relevante(text, do_cliente[-1]):
+                print(f"[EDITADA] edicao sem mudanca relevante, sem nova resposta: {number}")
+                return "ok", 200
+            if do_cliente:
+                print(f"[EDITADA] edicao mudou o pedido, respondendo a correcao: {number}")
+                historico[number].append({
+                    "role": "system",
+                    "content": (
+                        "O cliente EDITOU a mensagem anterior dele. A proxima mensagem e a versao corrigida e "
+                        "substitui a anterior: responda so a ela, sem repetir o que ja foi dito e sem somar os "
+                        "dois pedidos."
+                    ),
+                })
 
         if number and e_pedido_de_retirada(text):
             pedido_retirada[number] = True
@@ -2497,24 +2702,24 @@ def webhook():
             if not eh_retirada_atual and valor_total_pedido > valor_antes_taxa:
                 valor_txt = f"R$ {valor_total_pedido:.2f}".replace(".", ",")
                 mensagem_taxa = (
-                    f"Como o valor do pedido ficou abaixo de R$ 15,00, sera cobrada uma taxa de "
+                    f"Como o valor do pedido ficou abaixo de R$ 15,00, será cobrada uma taxa de "
                     f"entrega de R$ 3,50, ficando o total em {valor_txt}. 😊"
                 )
                 send(number, mensagem_taxa)
                 registrar_resposta_no_historico(number, mensagem_taxa)
 
             mensagem_final = (
-                "Seu pedido foi registrado! Pode passar na farmacia para retirar quando preferir. "
+                "Seu pedido foi registrado! Pode passar na farmácia para retirar quando preferir. "
                 "Foi um prazer te atender! 😊\n\n"
-                "Que tal deixar uma avaliacao para nos ajudar a melhorar?\n"
-                "⭐ Farmacia Saude e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg\n\n"
-                "Obrigada pela preferencia! Volte sempre. 💙"
+                "Que tal deixar uma avaliação para nos ajudar a melhorar?\n"
+                "⭐ Farmácia Saúde e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg\n\n"
+                "Obrigada pela preferência! Volte sempre. 💙"
             ) if eh_retirada_atual else (
-                "Seu pedido foi registrado e a entrega ja esta sendo providenciada! "
+                "Seu pedido foi registrado e a entrega já está sendo providenciada! "
                 "Foi um prazer te atender! 😊\n\n"
-                "Que tal deixar uma avaliacao para nos ajudar a melhorar?\n"
-                "⭐ Farmacia Saude e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg\n\n"
-                "Obrigada pela preferencia! Volte sempre. 💙"
+                "Que tal deixar uma avaliação para nos ajudar a melhorar?\n"
+                "⭐ Farmácia Saúde e Vida: https://search.google.com/local/writereview?placeid=ChIJAQBsTgC5rgARK0oiw3CQOpg\n\n"
+                "Obrigada pela preferência! Volte sempre. 💙"
             )
             send(number, mensagem_final)
             registrar_conversa(number, text, mensagem_final)
@@ -2585,7 +2790,7 @@ def webhook():
                 mensagens_farmaceutico[number] = []
                 ultimo_cliente_transferido = number
                 print(f"CONVERSA TRANSFERIDA PARA FARMACEUTICO: {number}")
-                mensagem_transferencia = "Vou te conectar com nosso farmaceutico para te orientar melhor sobre isso, so um momento! 😊"
+                mensagem_transferencia = "Vou te conectar com nosso farmacêutico para te orientar melhor sobre isso, só um momento! 😊"
                 send(number, mensagem_transferencia)
                 registrar_resposta_no_historico(number, mensagem_transferencia)
                 motivo_texto = "Cliente pediu indicacao/sugestao de medicamento"
@@ -2618,7 +2823,7 @@ def webhook():
                 pergunta_para_exibir = pergunta_original or text
                 transferido[number] = True
                 print(f"CONVERSA TRANSFERIDA PARA ATENDENTE HUMANO (fila do painel): {number}")
-                mensagem_transferencia = "Vou te conectar com uma de nossas atendentes, so um momento! 😊"
+                mensagem_transferencia = "Vou te conectar com uma de nossas atendentes, só um momento! 😊"
                 send(number, mensagem_transferencia)
                 registrar_resposta_no_historico(number, mensagem_transferencia)
                 motivo_texto = "Cliente pediu desconto"
@@ -2641,7 +2846,7 @@ def webhook():
                 print(f"CONVERSA TRANSFERIDA PARA ATENDENTE HUMANO (encomenda, fila do painel): {number}")
                 mensagem_transferencia = (
                     "Vou verificar com nossa equipe a possibilidade de encomendar esse item para "
-                    "voce, so um momento! 😊"
+                    "você, só um momento! 😊"
                 )
                 send(number, mensagem_transferencia)
                 registrar_resposta_no_historico(number, mensagem_transferencia)
@@ -2671,15 +2876,23 @@ def webhook():
                     print(f"[PRECO NEGOCIADO] Aplicando R$ {valor_negociado_aplicar:.2f} em codigo para {number}")
                     itens_pedido_extraidos[0]["valor_unitario"] = valor_negociado_aplicar
 
-                if dados_venda and algum_item_controlado(itens_pedido_extraidos):
+                if segurar_pedido_para_conferir(
+                    number, text, itens_pedido_extraidos,
+                    preco_negociado=bool(valor_negociado_aplicar),
+                ):
+                    if valor_negociado_aplicar:
+                        precos_negociados[number] = valor_negociado_aplicar
+                    return "ok", 200
+
+                nomes_controlados = [
+                    item.get("produto") for item in itens_pedido_extraidos
+                    if eh_controlado(item.get("produto"))
+                ]
+                if dados_venda and nomes_controlados:
                     aguardando_receita[number] = dados_venda
-                    nomes_controlados = [
-                        item.get("produto") for item in itens_pedido_extraidos
-                        if eh_controlado(item.get("produto"))
-                    ]
                     mensagem_receita = (
-                        "Para finalizar a compra, preciso que voce me envie uma foto da receita "
-                        f"medica de: {', '.join(nomes_controlados)}, por favor! 📋"
+                        "Para finalizar a compra, preciso que você me envie uma foto da receita "
+                        f"médica de: {', '.join(nomes_controlados)}, por favor! 📋"
                     )
                     send(number, mensagem_receita)
                     registrar_resposta_no_historico(number, mensagem_receita)
@@ -2761,7 +2974,7 @@ def webhook():
                             if not eh_retirada_atual and valor_total_pedido > valor_antes_taxa:
                                 valor_txt = f"R$ {valor_total_pedido:.2f}".replace(".", ",")
                                 mensagem_taxa = (
-                                    f"Como o valor do pedido ficou abaixo de R$ 15,00, sera cobrada uma "
+                                    f"Como o valor do pedido ficou abaixo de R$ 15,00, será cobrada uma "
                                     f"taxa de entrega de R$ 3,50, ficando o total em {valor_txt}. 😊"
                                 )
                                 send(number, mensagem_taxa)
@@ -2782,6 +2995,71 @@ def webhook():
         print("ERROR:", e)
 
     return "ok", 200
+
+
+def segurar_pedido_para_conferir(number, texto_cliente, itens, preco_negociado=False):
+    """Confere, em codigo, se cada item do pedido existe no estoque com aquela dosagem e
+    aquele preco. Se algum nao bater, NAO fecha: pergunta ao cliente (True = segurou).
+    Os itens conferidos recebem o nome completo do catalogo."""
+    duvidas = []
+    if itens:
+        for item in itens:
+            try:
+                produto, opcoes = conferir_item_do_pedido(
+                    item.get("produto"), None if preco_negociado else item.get("valor_unitario")
+                )
+            except Exception as e:
+                print("[CONFERENCIA] catalogo indisponivel, seguindo sem conferir:", e)
+                conferencias_do_pedido.pop(number, None)
+                return False
+            if produto:
+                item["produto"] = catalogo_nome_exibicao(produto)
+            else:
+                duvidas.append((item, opcoes))
+    if itens and not duvidas:
+        conferencias_do_pedido.pop(number, None)
+        return False
+
+    # a frase de encerramento que a IA escreveu nao foi enviada: sai do historico
+    if historico.get(number) and historico[number][-1].get("role") == "assistant":
+        historico[number].pop()
+    vezes = conferencias_do_pedido.get(number, 0) + 1
+    conferencias_do_pedido[number] = vezes
+    print(f"[CONFERENCIA] pedido segurado ({vezes}): {[d[0] for d in duvidas] or 'sem itens'}")
+
+    if vezes >= 3:
+        conferencias_do_pedido.pop(number, None)
+        transferido[number] = True
+        mensagem = "Vou pedir para uma de nossas atendentes confirmar os itens do seu pedido, só um momento! 😊"
+        send(number, mensagem)
+        registrar_resposta_no_historico(number, mensagem)
+        conversa_id = registrar_conversa(
+            number, texto_cliente, mensagem, transferida=True,
+            motivo="Conferir itens do pedido (produto, dosagem ou preco nao bateu com o estoque)", retornar_id=True,
+        )
+        if conversa_id:
+            conversa_ativa_id[number] = conversa_id
+        transferir_com_distribuicao_automatica(number, conversa_id)
+        return True
+
+    partes = ["Antes de fechar seu pedido, preciso confirmar uma coisinha:"]
+    for item, opcoes in duvidas:
+        if opcoes:
+            linhas = "\n".join(
+                "• " + catalogo_nome_exibicao(p) + ": R$ "
+                + f"{float(p.get('preco_venda') or p.get('preco') or 0):.2f}".replace(".", ",")
+                for p in opcoes
+            )
+            partes.append(f"Qual destas opções você quer para *{item.get('produto')}*?\n{linhas}")
+        else:
+            partes.append(f"Não encontrei *{item.get('produto')}* no estoque. Pode me dizer o nome e a dosagem de novo?")
+    if not duvidas:
+        partes.append("Pode me dizer quais produtos e quantas unidades você quer levar?")
+    mensagem = "\n\n".join(partes)
+    send(number, mensagem)
+    registrar_resposta_no_historico(number, mensagem)
+    registrar_conversa(number, texto_cliente, mensagem)
+    return True
 
 
 def registrar_resposta_no_historico(number, texto):
@@ -2858,6 +3136,18 @@ def buscar_ultimo_pedido_cliente(number):
         return None
 
 
+PALAVRAS_DE_SAUDACAO = {
+    "oi", "oie", "oii", "oiii", "ola", "opa", "alo", "hey", "ei", "bom", "boa", "dia", "tarde", "noite",
+    "tudo", "bem", "td", "bao", "beleza", "blz", "como", "vai", "voce", "vc", "voces", "vcs", "esta", "ta",
+    "e", "ai", "isabela", "por", "favor", "pessoal", "gente", "moca", "amiga",
+}
+
+
+def e_so_saudacao(texto):
+    palavras = re.findall(r"[a-z0-9]+", catalogo_sem_acento(texto or ""))
+    return all(p in PALAVRAS_DE_SAUDACAO for p in palavras)
+
+
 def ask_openai(number, text):
     eh_conversa_nova = number not in historico
     ultimo_pedido = None
@@ -2904,19 +3194,23 @@ def ask_openai(number, text):
         if ultimo_pedido and ultimo_pedido.get("endereco"):
             enderecos_conhecidos[number] = ultimo_pedido["endereco"]
 
-        if nome_conhecido:
+        chamado = f"{saudacao}, {nome_conhecido}!" if nome_conhecido else f"{saudacao}!"
+        apresentacao = f"{chamado} Sou a Isabela, atendente virtual da Farmácia Saúde e Vida."
+        if e_so_saudacao(text):
             instrucao = (
                 SYSTEM_PROMPT
-                + f" Esta e a PRIMEIRA mensagem. Voce DEVE responder EXATAMENTE com:"
-                + f" {saudacao}, {nome_conhecido}! Sou a Isabela, atendente virtual da Farmacia Saude e Vida."
-                + f" Como posso te ajudar hoje? e nada mais."
+                + " Esta e a PRIMEIRA mensagem. Voce DEVE responder EXATAMENTE com:"
+                + f" {apresentacao} Como posso te ajudar hoje? e nada mais."
             )
         else:
+            # o cliente ja chegou perguntando: apresenta e responde na mesma mensagem
             instrucao = (
                 SYSTEM_PROMPT
-                + f" Esta e a PRIMEIRA mensagem. Voce DEVE responder EXATAMENTE com:"
-                + f" {saudacao}! Sou a Isabela, atendente virtual da Farmacia Saude e Vida."
-                + f" Como posso te ajudar hoje? e nada mais."
+                + " Esta e a PRIMEIRA mensagem e o cliente JA fez um pedido ou pergunta. Comece com EXATAMENTE:"
+                + f" {apresentacao} Em seguida, na MESMA mensagem, responda ao que ele pediu,"
+                + " seguindo todas as regras. NAO pergunte 'como posso te ajudar'. Se a regra mandar responder"
+                + " SOMENTE com um comando (TRANSFERIR_FARMACEUTICO, TRANSFERIR_HUMANO, TRANSFERIR_ENCOMENDA ou"
+                + " CONSULTAR_ENTREGA), escreva so o comando, sem a apresentacao."
             )
     else:
         instrucao = SYSTEM_PROMPT + " Esta NAO e a primeira mensagem. NAO se apresente. Responda diretamente."
@@ -3022,7 +3316,7 @@ def ajustar_aviso_receita(reply, bloco_catalogo):
     reply = _r.sub(r"[ \t]*\|[ \t]*(?=\n|$)", "", reply)
     rn = _norm(reply)
     if marcados and any(c in rn for c in marcados) and "receita" not in rn:
-        reply = reply.rstrip() + "\n\nAtencao: para os itens que exigem receita, e necessario apresentar a receita medica valida na entrega ou retirada."
+        reply = reply.rstrip() + "\n\nAtenção: para os itens que exigem receita, é necessário apresentar a receita médica válida na entrega ou retirada."
     return reply
 
 

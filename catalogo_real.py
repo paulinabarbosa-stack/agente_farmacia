@@ -446,6 +446,46 @@ def _exige_receita(p):
     return any(a in txt for a in _ANTIBIOTICOS)
 
 
+# reserva, caso a tabela marcas_equivalentes nao responda
+_CONTROLADOS_BASE = (
+    "clonazepam", "alprazolam", "escitalopram", "sertralina", "ritalina", "venvanse", "concerta",
+)
+
+
+def nome_exige_receita(nome):
+    """True se o NOME ja diz que exige receita: antibiotico, ou marca/principio ativo
+    controlado da tabela marcas_equivalentes. Usado no fechamento da venda."""
+    txt = _sem_acento(nome or "")
+    if any(a in txt for a in _ANTIBIOTICOS + _CONTROLADOS_BASE):
+        return True
+    for marca, (principio, controlado) in _marcas().items():
+        if not controlado:
+            continue
+        for termo in (marca, principio):
+            if len(termo) >= 4 and re.search(rf"\b{re.escape(termo)}\b", txt):
+                return True
+    return False
+
+
+def produto_controlado_no_hos(produto_id):
+    """True se o HOS marcou o produto como Controlado."""
+    try:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/produtos",
+            headers=_headers(),
+            params={"id": f"eq.{produto_id}", "select": "ctrl:hos_raw->>Controlado", "limit": 1},
+            timeout=10,
+        )
+        if not r.ok:
+            print(f"[CATALOGO] erro ao ver controlado: {r.status_code} {r.text[:120]}")
+            return False
+        linhas = r.json()
+        return bool(linhas) and str(linhas[0].get("ctrl") or "").strip().lower() == "true"
+    except Exception as e:
+        print("[CATALOGO] erro ao ver controlado:", e)
+        return False
+
+
 def _linhas(achados, limite):
     linhas = []
     # Ordena do MAIS BARATO para o mais caro (itens sem preco vao para o fim).
@@ -625,6 +665,73 @@ def _escolha_numerica(texto):
     return None
 
 
+def _doses(texto):
+    t = _sem_acento(texto).replace(",", ".")
+    return set(re.findall(r"\d+(?:\.\d+)?(?:mg|mcg|ml|ui|g)\b", re.sub(r"(\d)\s+(mg|mcg|ml|ui|g)\b", r"\1\2", t)))
+
+
+def conferir_item_do_pedido(nome, preco):
+    """Confere um item antes de fechar a venda. Devolve (produto, opcoes):
+    produto = item do estoque com o mesmo nome, dosagem e preco; se nao houver um unico
+    certo, produto = None e opcoes = ate 5 itens parecidos para o cliente escolher.
+    preco None = preco negociado com atendente, nao confere o valor."""
+    palavras = [t for t in _tokens(nome or "") if not re.search(r"\d", t)]
+    if not palavras:
+        return None, []
+    candidatos = {p["id"]: p for p in _com_estoque(_buscar_produtos(palavras[:1]))}
+    if len(palavras) > 1:
+        candidatos.update({p["id"]: p for p in _com_estoque(_buscar_produtos(palavras[:2]))})
+    opcoes = sorted(candidatos.values(), key=lambda p: (_preco_do_item(p) <= 0, _preco_do_item(p)))[:5]
+    if not candidatos:
+        return None, []
+
+    doses = _doses(nome)
+    pedidas = set(re.findall(r"[a-z0-9]+", _sem_acento(nome)))
+    certos = []
+    for p in candidatos.values():
+        exibido = _nome_para_exibir(p)
+        if not doses <= _doses(exibido):
+            continue
+        if preco is not None and abs(_preco_do_item(p) - (_num_preco(preco) or 0)) > 0.011:
+            continue
+        do_produto = set(re.findall(r"[a-z0-9]+", _sem_acento(exibido)))
+        certos.append((len(pedidas & do_produto), -len(do_produto - pedidas), p))
+    if not certos:
+        return None, opcoes
+    certos.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    if len(certos) > 1 and certos[0][0] == certos[1][0]:
+        # mais de um serve igualmente (ex.: sem dizer o laboratorio): o cliente escolhe
+        if pedidas != set(re.findall(r"[a-z0-9]+", _sem_acento(_nome_para_exibir(certos[0][2])))):
+            return None, [x[2] for x in certos][:5]
+    return certos[0][2], []
+
+
+def _num_preco(valor):
+    try:
+        return float(str(valor).replace("R$", "").replace(",", ".").strip())
+    except Exception:
+        return None
+
+
+def _escolha_com_pergunta(texto):
+    """'1 e tem amoxicilina?' -> (1, 'tem amoxicilina?'): escolha da lista anterior MAIS um
+    pedido novo. '2 dipirona' ou '1 caixa' NAO entram aqui (numero = quantidade)."""
+    m = re.match(
+        r"\s*(?:quero |pode ser |vou querer |vou levar )?(?:o |a )?(?:opcao |opção |numero |número |item )?"
+        r"(\d{1,2}|primeir[oa]|segund[oa]|terceir[oa]|quart[oa]|quint[oa])\s*"
+        r"(?:,\s*e\s|,\s|\.\s|\se\s|\n)\s*(.+)",
+        texto or "", flags=re.I | re.S,
+    )
+    if not m:
+        return None
+    bruto, resto = m.group(1).lower(), m.group(2).strip()
+    numero = int(bruto) if bruto.isdigit() else _ORDINAIS.get(bruto)
+    # "1 e 2" / "1, 2 e 3": sao varias escolhas, nao um pedido novo
+    if not numero or not _segmentos(resto) or re.match(r"\d{1,2}\b(?!\s*[a-z])", resto):
+        return None
+    return numero, resto
+
+
 def contexto_catalogo(texto_atual, textos_anteriores=None):
     """Devolve um bloco de texto com produtos reais em estoque, ou ''."""
     if not SUPABASE_URL or not SUPABASE_ANON_KEY:
@@ -647,7 +754,7 @@ def contexto_catalogo(texto_atual, textos_anteriores=None):
                     texto_catalogo = t
                     aviso_escolha = (
                         f"ATENCAO: o cliente respondeu APENAS com o numero {escolha}. Olhe a SUA ULTIMA MENSAGEM: "
-                        f"se ela era uma lista numerada de opcoes, o cliente ESCOLHEU a opcao {escolha} dessa lista "
+                        f"se ela era uma lista de opcoes (conte de cima para baixo), o cliente ESCOLHEU a opcao {escolha} dessa lista "
                         f"(use exatamente o item e o preco dessa opcao, conferindo no catalogo abaixo); se ela perguntava "
                         f"a quantidade, entao {escolha} e a quantidade. NUNCA diga que o produto nao esta na tabela de "
                         f"precos nem que houve confusao: o catalogo abaixo e a fonte oficial.\n"
@@ -655,6 +762,20 @@ def contexto_catalogo(texto_atual, textos_anteriores=None):
                     print(f"[CATALOGO] mensagem so de escolha ({escolha}): reusando busca anterior")
                     break
         segmentos = _segmentos(texto_catalogo)
+        mista = _escolha_com_pergunta(texto_atual) if not escolha else None
+        if mista and textos_anteriores:
+            for t in reversed(textos_anteriores[-4:]):
+                if not _escolha_numerica(t) and _segmentos(t):
+                    segmentos = (_segmentos(t)[:2] + _segmentos(mista[1]))[:4]
+                    aviso_escolha = (
+                        f"ATENCAO: a mensagem do cliente tem DUAS partes. (A) Ele ESCOLHEU a opcao {mista[0]} da lista "
+                        f"da SUA ULTIMA MENSAGEM (conte de cima para baixo): confirme esse item com nome e preco. "
+                        f"(B) Ele TAMBEM pediu: \"{mista[1]}\". Responda as DUAS partes na mesma mensagem, "
+                        f"comecando pela confirmacao do item escolhido. Se a sua ultima mensagem nao tinha lista de "
+                        f"opcoes, trate {mista[0]} como quantidade.\n"
+                    )
+                    print(f"[CATALOGO] escolha ({mista[0]}) + pedido novo na mesma mensagem")
+                    break
         if not segmentos:
             return ""
         # mensagem so com dose (ex.: "40mg", "o de 10mg"): junta com o remedio da mensagem anterior.
@@ -753,8 +874,8 @@ def contexto_catalogo(texto_atual, textos_anteriores=None):
             "do cliente, tem prioridade sobre a tabela fixa de precos):\n"
             + aviso_escolha + "\n".join(partes) + "\n" + REGRAS
         )
-    except (CatalogoIndisponivel, requests.exceptions.RequestException) as e:
-        print("[CATALOGO] BANCO INDISPONIVEL:", e)
+    except Exception as e:
+        print(f"[CATALOGO] BANCO INDISPONIVEL ({type(e).__name__}):", e)
         return (
             "\n\nCATALOGO INDISPONIVEL - o sistema de consulta de estoque esta com instabilidade neste momento. "
             "REGRAS ABSOLUTAS para esta resposta: (1) NAO diga que o produto nao existe, que nao temos ou que esta "
@@ -763,6 +884,3 @@ def contexto_catalogo(texto_atual, textos_anteriores=None):
             "explique que o sistema de consulta de estoque esta com uma instabilidade momentanea e peca para o "
             "cliente tentar novamente em alguns minutos; (5) NAO feche nem confirme pedidos agora."
         )
-    except Exception as e:
-        print("[CATALOGO] erro:", e)
-        return ""

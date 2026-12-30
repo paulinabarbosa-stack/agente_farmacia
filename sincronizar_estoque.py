@@ -32,6 +32,8 @@ ainda nao existir, rode uma vez no SQL Editor do Supabase:
 import os
 import re
 import time
+from datetime import datetime, timezone
+
 import requests
 
 from hos_api import get_estoque, CHAVE_POR_CODIGO
@@ -171,35 +173,77 @@ def _extrair_quantidade(estoque_item):
     return None
 
 
-def _upsert_estoque(produto_id, unidade_id, quantidade):
-    """Insere ou atualiza uma linha na tabela estoque, usando produto_id +
-    unidade_id como chave de conflito. Requer a constraint UNIQUE citada no
-    topo do arquivo.
+TAMANHO_LOTE_ESTOQUE = 500
+PAUSA_ENTRE_LOTES_SEGUNDOS = 1  # nao sobrecarregar o banco
 
-    A coluna estoque.quantidade e do tipo integer no Supabase - por isso
-    convertemos aqui antes de enviar (a HOS pode mandar a quantidade como
-    float, tipo 3.0)."""
-    try:
-        quantidade_int = int(round(quantidade))
 
-        headers = _headers_admin()
-        headers["Prefer"] = "resolution=merge-duplicates"
-        body = {
+def _enviar_linhas(linhas):
+    """Upsert de varias linhas de uma vez na tabela estoque (chave produto_id +
+    unidade_id). Envia tambem atualizado_em, para a data mostrar a ultima sincronizacao."""
+    headers = _headers_admin()
+    headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
+    return requests.post(
+        f"{SUPABASE_URL}/rest/v1/estoque",
+        json=linhas,
+        headers=headers,
+        params={"on_conflict": "produto_id,unidade_id"},
+        timeout=60,
+    )
+
+
+def _gravar_estoque(quantidades):
+    """Grava {(produto_id, unidade_id): quantidade} em lotes. Devolve
+    (linhas_gravadas, banco_falhou). Se um lote for recusado por causa de uma linha
+    ruim, tenta linha por linha, para uma linha nao derrubar as outras."""
+    agora = datetime.now(timezone.utc).isoformat()
+    linhas = [
+        {
             "produto_id": produto_id,
             "unidade_id": unidade_id,
-            "quantidade": quantidade_int,
+            # a coluna e integer; a HOS manda float (3.0)
+            "quantidade": int(round(quantidade)),
+            "atualizado_em": agora,
         }
-        params = {"on_conflict": "produto_id,unidade_id"}
-        r = requests.post(
-            f"{SUPABASE_URL}/rest/v1/estoque", json=body, headers=headers, params=params, timeout=15
-        )
-        if not r.ok:
-            print(
-                f"[SINCRONIZAR ESTOQUE] Erro no upsert (produto_id={produto_id}, "
-                f"unidade_id={unidade_id}): {r.status_code} {r.text[:300]}"
-            )
-    except Exception as e:
-        print("[SINCRONIZAR ESTOQUE] Erro ao fazer upsert de estoque:", e)
+        for (produto_id, unidade_id), quantidade in quantidades.items()
+    ]
+    gravadas = 0
+    banco_falhou = False
+    for inicio in range(0, len(linhas), TAMANHO_LOTE_ESTOQUE):
+        lote = linhas[inicio:inicio + TAMANHO_LOTE_ESTOQUE]
+        r = None
+        for tentativa in (1, 2):
+            try:
+                r = _enviar_linhas(lote)
+                if r.ok or r.status_code < 500:
+                    break
+            except Exception as e:
+                print(f"[SINCRONIZAR ESTOQUE] Erro no upsert do lote {inicio} (tentativa {tentativa}):", e)
+                r = None
+            time.sleep(2)
+        if r is not None and r.ok:
+            gravadas += len(lote)
+            time.sleep(PAUSA_ENTRE_LOTES_SEGUNDOS)
+            continue
+        if r is None or r.status_code >= 500:
+            banco_falhou = True
+            if r is not None:
+                print(f"[SINCRONIZAR ESTOQUE] Erro no upsert do lote {inicio}: {r.status_code} {r.text[:200]}")
+            continue
+        print(f"[SINCRONIZAR ESTOQUE] Lote {inicio} recusado ({r.status_code} {r.text[:200]}); indo linha por linha")
+        for linha in lote:
+            try:
+                r1 = _enviar_linhas([linha])
+                if r1.ok:
+                    gravadas += 1
+                else:
+                    print(
+                        f"[SINCRONIZAR ESTOQUE] Erro no upsert (produto_id={linha['produto_id']}, "
+                        f"unidade_id={linha['unidade_id']}): {r1.status_code} {r1.text[:200]}"
+                    )
+            except Exception as e:
+                banco_falhou = True
+                print("[SINCRONIZAR ESTOQUE] Erro ao fazer upsert de estoque:", e)
+    return gravadas, banco_falhou
 
 
 LIMITE_ESTOQUE_POR_CHAMADA = 100000   # limit alto, como a HOS orientou
@@ -297,7 +341,7 @@ def sincronizar_uma_vez():
 
         print(f"[SINCRONIZAR ESTOQUE] Codigo {codigo} [{modo}]: {len(itens)} produto(s) recebido(s)")
 
-        atualizados = 0
+        quantidades = {}
         pulados_produto = 0
         pulados_unidade = 0
         pulados_quantidade = 0
@@ -334,8 +378,9 @@ def sincronizar_uma_vez():
                     pulados_quantidade += 1
                     continue
 
-                _upsert_estoque(produto_id, unidade_id, quantidade)
-                atualizados += 1
+                quantidades[(produto_id, unidade_id)] = quantidade
+
+        atualizados, banco_falhou = _gravar_estoque(quantidades)
 
         print(
             f"[SINCRONIZAR ESTOQUE] Codigo {codigo} concluido: {atualizados} linha(s) de estoque atualizada(s), "
@@ -347,7 +392,12 @@ def sincronizar_uma_vez():
         if exemplos_sem_correspondencia:
             print(f"[SINCRONIZAR ESTOQUE] Exemplos sem correspondencia (ate 5): {exemplos_sem_correspondencia}")
 
-        # So avanca o lastupdate depois de processar com sucesso.
+        # Se o banco falhou, NAO avanca o lastupdate: o proximo ciclo pede de novo
+        # o que ficou sem gravar.
+        if banco_falhou:
+            print(f"[SINCRONIZAR ESTOQUE] Codigo {codigo}: houve falha no banco, vou repetir no proximo ciclo")
+            continue
+
         _ultimo_lastupdate[codigo] = marca_desta_consulta
         if precisa_completa:
             _ultima_carga_completa[codigo] = agora
